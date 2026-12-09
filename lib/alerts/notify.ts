@@ -77,7 +77,8 @@ export function webhookRequest(target: string, m: Message): { body: string; head
   const line = `${m.title}\n${m.body}\n${m.url}${m.search ? `\nSearch X: ${m.search}` : ''}`;
   // Alert text includes headlines from anywhere, which mustn't be able to ping a whole channel.
   if (host === 'discord.com' || host === 'discordapp.com') {
-    return { body: JSON.stringify({ content: line, allowed_mentions: { parse: [] } }), headers: { 'content-type': 'application/json' } };
+    const content = line.length > 2000 ? `${line.slice(0, 1999)}…` : line;
+    return { body: JSON.stringify({ content, allowed_mentions: { parse: [] } }), headers: { 'content-type': 'application/json' } };
   }
   if (host === 'hooks.slack.com') {
     return { body: JSON.stringify({ text: line.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') }), headers: { 'content-type': 'application/json' } };
@@ -96,7 +97,7 @@ const HEARTBEAT_DELAY = '40m';
 const HEARTBEAT_SEQUENCE = 'gridalert-heartbeat';
 
 const isNtfy = (target: string) => {
-  const host = new URL(target).host;
+  const host = new URL(target).hostname;
   return host === 'ntfy.sh' || host.startsWith('ntfy.');
 };
 

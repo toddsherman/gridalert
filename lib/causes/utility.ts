@@ -8,7 +8,7 @@ const PATTERNS: Array<[CauseCategory, RegExp]> = [
   // Crew activity and "we don't know yet" both say nothing about the cause. Kubra's -NDA- is no data,
   // and [object Object] is what a reader once stored for it.
   ['pending', /pending|investigat|not yet|unknown|undetermined|unspecified|unplanned|analyz|patrol|assess|being determined|current outage|\bnda\b|no data|\[object object\]|^\s*$/i],
-  ['planned', /planned|scheduled|maintenance|construction|psps|safety shut/i],
+  ['planned', /planned|scheduled|maintenance|construction|psps|safety (?:power )?shut/i],
   ['weather', /weather|storm|wind|lightning|snow|\bice\b|flood|hurricane|tornado/i],
   ['tree', /tree|vegetation|limb|branch|palm/i],
   ['wildlife', /animal|bird|squirrel|snake|raccoon/i],

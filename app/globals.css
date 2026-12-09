@@ -24,7 +24,7 @@
   --warn: #b58a43;
   --serious: #b64832;
   --critical: #b64832;
-  --heat-1: #f4f1ea;
+  --heat-1: #cbc3b3;
   --heat-2: #8d887e;
   --heat-3: #b58a43;
   --heat-4: #b64832;
@@ -74,9 +74,6 @@ body {
 @media (prefers-reduced-motion: no-preference) {
   .current {
     animation: current 3.2s linear infinite;
-  }
-  .current-slow {
-    animation-duration: 5.5s;
   }
   @keyframes current {
     from { stroke-dashoffset: 100; }
@@ -130,7 +127,9 @@ body {
 }
 
 .metro-dot:hover,
-.metro-dot:focus-visible {
+.metro-dot:focus-visible,
+a:hover .metro-dot,
+a:focus-visible .metro-dot {
   stroke: var(--ink);
 }
 

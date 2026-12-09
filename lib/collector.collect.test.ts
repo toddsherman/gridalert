@@ -18,22 +18,20 @@ const run = (previous: LastGoodMap = {}) => collect(previous, DEFAULT_SETTINGS, 
 const metroCandidate = (result: Awaited<ReturnType<Collect>>, cbsa: string) => result.candidates.find((c) => c.key === `metro:${cbsa}`)!;
 
 before(async () => {
-  mock.module('./sources/read.ts', {
-    namedExports: {
-      readSource: async (s: { id: string }) => {
-        const r = readings[s.id];
-        if (r instanceof Error) throw r;
-        return r ?? { customersOut: 1 };
-      },
-      validateReading: (await import('./sources/read.ts')).validateReading,
+  const mockModule = (specifier: string, exports: Record<string, unknown>) =>
+    mock.module(specifier, { exports } as Parameters<typeof mock.module>[1]);
+  mockModule('./sources/read.ts', {
+    readSource: async (s: { id: string }) => {
+      const r = readings[s.id];
+      if (r instanceof Error) throw r;
+      return r ?? { customersOut: 1 };
     },
+    validateReading: (await import('./sources/read.ts')).validateReading,
   });
-  mock.module('./sources/odin.ts', {
-    namedExports: {
-      readOdin: async () => {
-        if (odin instanceof Error) throw odin;
-        return odin;
-      },
+  mockModule('./sources/odin.ts', {
+    readOdin: async () => {
+      if (odin instanceof Error) throw odin;
+      return odin;
     },
   });
   ({ collect } = await import('./collector.ts'));
@@ -108,6 +106,76 @@ describe('an incomplete picture', () => {
     readings[feed.id] = { customersOut: 30_000, areas: [{ name: 'Nowhere In Particular', kind: 'county', customersOut: 30_000 }] };
     const { candidates } = await run();
     assert.equal(candidates.find((c) => c.key === `utility:${feed.id}`)!.customers, 30_000);
+  });
+
+  it('routes areasMissing outages to the utility when there are no prior counties to resplit', async () => {
+    const feed = multiMetroFeed();
+    readings[feed.id] = { customersOut: 80_000, areasMissing: true };
+    const { candidates, snapshot } = await run({ [feed.id]: { at: NOW.toISOString(), customersOut: 0, counties: {} } });
+    const utility = candidates.find((c) => c.key === `utility:${feed.id}`)!;
+    assert.equal(utility.customers, 80_000);
+    assert.equal(utility.complete, false);
+    assert.equal(snapshot.utilities.find((u) => u.id === feed.id)!.attributedOut, 0);
+  });
+});
+
+describe('state-sliced shared-EIA feeds (PacifiCorp)', () => {
+  it('scopes shared-EIA state feeds without narrowing single-source feeds', () => {
+    assert.equal(registry.scopedState(registry.sourceById.get('pacificorp-or')!), 'OR');
+    assert.equal(registry.scopedState(registry.sourceById.get('pacificorp-wy')!), 'WY');
+    assert.equal(registry.scopedState(registry.sourceById.get('idahopower')!), undefined);
+    const total = ['pacificorp-ut', 'pacificorp-or', 'pacificorp-wy', 'pacificorp-wa', 'pacificorp-id', 'pacificorp-ca']
+      .reduce((sum, id) => sum + registry.customersOf(registry.sourceById.get(id)!), 0);
+    assert.equal(total, registry.utilityByEia.get(14354)!.customers);
+  });
+
+  it('isolates ODIN fallback and odinAhead to each slice state', async () => {
+    readings['pacificorp-ca'] = new Error('down');
+    readings['pacificorp-wy'] = { customersOut: 0 };
+    odin = [
+      { eiaId: 14354, utilityName: 'PacifiCorp', fips: '41051', customersOut: 600 },
+      { eiaId: 14354, utilityName: 'PacifiCorp', fips: '49035', customersOut: 400 },
+    ];
+    const first = await run();
+    const ca = first.snapshot.utilities.find((u) => u.id === 'pacificorp-ca')!;
+    const wy = first.snapshot.utilities.find((u) => u.id === 'pacificorp-wy')!;
+    assert.equal(ca.health, 'down');
+    assert.equal(ca.via, 'none');
+    assert.equal(ca.customersOut, 0);
+    assert.equal(wy.odinAhead, 0);
+
+    // ODIN outages inside CA and WY still reach their own slices.
+    odin = [
+      { eiaId: 14354, utilityName: 'PacifiCorp', fips: '06093', customersOut: 250 },
+      { eiaId: 14354, utilityName: 'PacifiCorp', fips: '56037', customersOut: 300 },
+    ];
+    const second = await run();
+    const caFallback = second.snapshot.utilities.find((u) => u.id === 'pacificorp-ca')!;
+    const wyAhead = second.snapshot.utilities.find((u) => u.id === 'pacificorp-wy')!;
+    assert.equal(caFallback.via, 'odin');
+    assert.equal(caFallback.health, 'stale');
+    assert.equal(caFallback.customersOut, 250);
+    assert.equal(wyAhead.odinAhead, 1);
+  });
+
+  it('keeps metro completeness isolated to slices serving that metro state and capped by slice size', async () => {
+    readings['pacificorp-wy'] = new Error('down');
+    const wyDown = await run();
+    assert.equal(metroCandidate(wyDown, '41620').complete, true, 'Salt Lake City unaffected by WY');
+    assert.equal(metroCandidate(wyDown, '38900').complete, true, 'Portland unaffected by WY');
+
+    readings = { 'pacificorp-ut': new Error('down') };
+    const utDown = await run();
+    assert.equal(metroCandidate(utDown, '41620').complete, false, 'Salt Lake City blind when UT is down');
+    assert.equal(metroCandidate(utDown, '38900').complete, true, 'Portland unaffected by UT');
+
+    readings = { 'pacificorp-wa': new Error('down') };
+    const waDown = await run();
+    assert.equal(metroCandidate(waDown, '38900').complete, true, 'Portland stays complete when capped WA slice (<10%) is down');
+
+    readings = { 'pacificorp-or': new Error('down') };
+    const orDown = await run();
+    assert.equal(metroCandidate(orDown, '38900').complete, false, 'Portland blind when OR slice is down');
   });
 });
 

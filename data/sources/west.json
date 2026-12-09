@@ -75,6 +75,7 @@
       "state": "OR"
     },
     "granularity": "county",
+    "customers": 640000,
     "notes": "PacifiCorp state slice OR; same EIA id as the other five pacificorp-* entries, sum all six for the utility. Unplanned customers only."
   },
   {
@@ -94,6 +95,7 @@
       "state": "WA"
     },
     "granularity": "county",
+    "customers": 140000,
     "notes": "PacifiCorp state slice WA; same EIA id as the other five pacificorp-* entries, sum all six for the utility. Unplanned customers only."
   },
   {
@@ -113,6 +115,7 @@
       "state": "CA"
     },
     "granularity": "county",
+    "customers": 48000,
     "notes": "PacifiCorp state slice CA; same EIA id as the other five pacificorp-* entries, sum all six for the utility. Unplanned customers only."
   },
   {
@@ -132,6 +135,7 @@
       "state": "UT"
     },
     "granularity": "county",
+    "customers": 1070000,
     "notes": "PacifiCorp state slice UT; same EIA id as the other five pacificorp-* entries, sum all six for the utility. Unplanned customers only."
   },
   {
@@ -151,6 +155,7 @@
       "state": "WY"
     },
     "granularity": "county",
+    "customers": 145000,
     "notes": "PacifiCorp state slice WY; same EIA id as the other five pacificorp-* entries, sum all six for the utility. Unplanned customers only."
   },
   {
@@ -170,6 +175,7 @@
       "state": "ID"
     },
     "granularity": "county",
+    "customers": 93898,
     "notes": "PacifiCorp state slice ID; same EIA id as the other five pacificorp-* entries, sum all six for the utility. Unplanned customers only."
   },
   {

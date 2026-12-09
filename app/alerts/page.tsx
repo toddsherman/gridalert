@@ -63,15 +63,18 @@ export default async function AlertsPage() {
                 </tr>
               </thead>
               <tbody>
-                {log.slice(0, 200).map((e) => (
-                  <tr key={e.id} className="border-t border-line">
-                    <td className="tabular whitespace-nowrap px-4 py-2 text-ink-2">{eastern(e.at)}</td>
-                    <td className="px-4 py-2">{kindOf(e)}</td>
-                    <td className="px-4 py-2">{e.label}</td>
-                    <td className="tabular px-4 py-2 text-right">{e.key.startsWith('system:') ? e.detail : num(e.people)}</td>
-                    <td className="px-4 py-2 text-ink-2">{e.dropped ? 'Could not be sent' : e.siteOnly ? 'Site only' : (e.channels?.join(', ') ?? '')}</td>
-                  </tr>
-                ))}
+                {log.slice(0, 200).map((e) => {
+                  const system = e.key.startsWith('system:');
+                  return (
+                    <tr key={e.id} className="border-t border-line">
+                      <td className="tabular whitespace-nowrap px-4 py-2 text-ink-2">{eastern(e.at)}</td>
+                      <td className="px-4 py-2">{kindOf(e)}</td>
+                      <td className="px-4 py-2">{e.label}</td>
+                      <td className={system ? 'px-4 py-2 text-left' : 'tabular px-4 py-2 text-right'}>{system ? e.detail : e.kind === 'reported' ? '—' : num(e.people)}</td>
+                      <td className="px-4 py-2 text-ink-2">{e.dropped ? 'Could not be sent' : e.siteOnly ? 'Site only' : (e.channels?.join(', ') ?? '')}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

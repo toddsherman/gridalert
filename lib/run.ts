@@ -49,6 +49,7 @@ const STORM_CHECK = 'storm-check';
 const ODIN = 'odin';
 const PROBES = 'probes';
 const HUGE_FEED = 'huge-feed';
+const hugeFeedIssue = (id: string) => `${HUGE_FEED}:${id}`;
 const platformIssue = (method: string) => `platform:${method}`;
 
 const URGENT_KINDS: ReadonlySet<string> = new Set(['unexplained', 'simultaneous', 'deliberate', 'reported']);
@@ -228,12 +229,14 @@ async function sendOutbox(items: OutboxItem[], blackouts: Blackout[], settings: 
     const message = formatEvent(withCause(item.event, blackouts));
     // The public and the owner are tried apart, so one failing never resends to the other.
     if (item.shared === undefined && isPublic(item.event)) {
-      const shared = await sendToSubscribers(message).catch((err) => console.error('browser delivery failed:', item.event.key, (err as Error).message));
+      const shared = await sendToSubscribers(message, deadline).catch((err) => console.error('browser delivery failed:', item.event.key, (err as Error).message));
       if (shared !== undefined) item = { ...item, shared };
     }
     if (!item.channels) {
       try {
-        item = { ...item, channels: (await deliver(message, settings)).channels, sentAt: now.toISOString() };
+        const res = await deliver(message, settings);
+        if (res.errors.length) console.error('partial delivery failure:', item.event.key, res.errors.join('; '));
+        item = { ...item, channels: res.channels, sentAt: now.toISOString() };
       } catch (err) {
         console.error('delivery failed:', item.event.key, (err as Error).message);
       }
@@ -310,9 +313,12 @@ export async function runOnce(now = new Date()): Promise<RunResult> {
 
   const deliveryDeadline = started + DELIVERY_BUDGET_MS;
   const outcomes = new Map<string, Partial<AlertEvent>>();
+  const droppedAlerts: AlertEvent[] = [];
   const deliveredFrom = (sent: Awaited<ReturnType<typeof sendOutbox>>) => {
     for (const [id, outcome] of sent.outcomes) outcomes.set(id, outcome);
-    return [...sent.remaining, ...droppedNotices(sent.dropped, now.toISOString())];
+    const notices = droppedNotices(sent.dropped, now.toISOString());
+    for (const n of notices) if (!droppedAlerts.some((e) => e.id === n.event.id)) droppedAlerts.push(n.event);
+    return [...sent.remaining, ...notices];
   };
 
   // Anything left from an earlier poll goes first, so a slow or failing poll can't hold it back.
@@ -350,11 +356,18 @@ export async function runOnce(now = new Date()): Promise<RunResult> {
   const logOnly: AlertEvent[] = [];
   if (odin) logOnly.push(systemEvent(`system:${ODIN}`, odin, 'ODIN feed', odin === 'opened' ? "DOE's ODIN feed has stopped updating, so outages at utilities only it covers, Houston's among them, can't be seen." : 'ODIN is updating again.', at));
   const huge = hugeFeedsOut(snapshot, now.getTime());
-  const hugeFeed = trackIssue(issues, HUGE_FEED, huge.length > 0, 1);
-  if (hugeFeed) {
+  const hugePrefix = `${HUGE_FEED}:`;
+  const hadHuge = Boolean(issues[HUGE_FEED]) || Object.keys(issues).some((k) => k.startsWith(hugePrefix));
+  delete issues[HUGE_FEED];
+  const hugeIds = new Set(huge.map((u) => u.id));
+  for (const key of Object.keys(issues)) if (key.startsWith(hugePrefix) && !hugeIds.has(key.slice(hugePrefix.length))) delete issues[key];
+  const newlyOut = huge.filter((u) => trackIssue(issues, hugeFeedIssue(u.id), true, 1) === 'opened');
+  if (newlyOut.length) {
     const served = (id: string) => num(customersOf(sources.find((s) => s.id === id)!));
-    const detail = hugeFeed === 'opened' ? `${huge.map((u) => `${u.name} (${served(u.id)} customers)`).join(' and ')} can't be read and ${huge.length === 1 ? 'has' : 'have'} been out for over an hour, so a blackout there would go unseen.` : 'The very large feeds that were out are being read again.';
-    events.push(systemEvent(`system:${HUGE_FEED}`, hugeFeed, 'A very large feed', detail, at));
+    const detail = `${newlyOut.map((u) => `${u.name} (${served(u.id)} customers)`).join(' and ')} can't be read and ${newlyOut.length === 1 ? 'has' : 'have'} been out for over an hour, so a blackout there would go unseen.`;
+    events.push(systemEvent(`system:${HUGE_FEED}`, 'opened', 'A very large feed', detail, at));
+  } else if (hadHuge && !huge.length) {
+    events.push(systemEvent(`system:${HUGE_FEED}`, 'resolved', 'A very large feed', 'The very large feeds that were out are being read again.', at));
   }
   const platforms = platformReadings(snapshot);
   for (const p of platforms) {
@@ -403,6 +416,7 @@ export async function runOnce(now = new Date()): Promise<RunResult> {
     }
     if (due?.changed) await writeDoc(PATHS.simultaneous, due.simultaneous);
   } catch (err) {
+    if (err instanceof BlobPreconditionFailedError) return { skipped: 'another run updated state first' };
     console.error('notice update failed:', err);
     upkeepFailed = true;
   }
@@ -429,13 +443,23 @@ export async function runOnce(now = new Date()): Promise<RunResult> {
   const month = drillMonth(now);
   const drillDue = month !== undefined && saved.drilled !== month;
   if (drillDue) raised.push(runDrill(settings, now));
-  sending = [...sending, ...raised.map((event) => ({ event, attempts: 0 }))];
+  const raisedNew = raised.filter((e) => !sending.some((item) => item.event.id === e.id));
+  if (raisedNew.length) {
+    const withRaised = [...sending, ...raisedNew.map((event) => ({ event, attempts: 0 }))];
+    try {
+      etag = await swapDoc(PATHS.engine, { ...next, issues, outbox: withRaised, drilled: drillDue ? month : saved.drilled }, etag);
+    } catch (err) {
+      if (err instanceof BlobPreconditionFailedError) return { skipped: 'another run updated state first' };
+      console.error('outbox update failed:', err);
+    }
+    sending = withRaised;
+  }
 
   const sent = await sendOutbox(sending, blackouts, settings, now, deliveryDeadline);
   const remaining = deliveredFrom(sent);
   const delivered = [...outcomes.values()].filter((o) => o.sentAt).length;
 
-  const logged = [...ordinary.map((e) => ({ ...withCause(e, blackouts), siteOnly: true })), ...logOnly.map((e) => ({ ...e, siteOnly: true })), ...events, ...queued, ...raised];
+  const logged = [...ordinary.map((e) => ({ ...withCause(e, blackouts), siteOnly: true })), ...logOnly.map((e) => ({ ...e, siteOnly: true })), ...events, ...queued, ...raisedNew, ...droppedAlerts];
   const sideWrites = await Promise.allSettled([historyDue ? updateHistory(snapshot, now) : null, archiveSample(snapshot, now), updateAlertLog(logged, outcomes)]);
   for (const r of sideWrites) if (r.status === 'rejected') console.error('side write failed:', r.reason);
 

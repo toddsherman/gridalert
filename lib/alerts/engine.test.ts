@@ -160,9 +160,20 @@ describe('when data goes missing', () => {
   });
 
   it('closes an alert whose area has left the list, after a wait', () => {
-    assert.ok(evaluate(opened(), [], settings, later(11)).state.open['metro:12580']);
-    const { state, events } = evaluate(opened(), [], settings, later(13));
+    const missing = evaluate(opened(), [], settings, later(1));
+    assert.equal(missing.state.open['metro:12580'].blindSince, t(0).toISOString());
+    const stillMissing = evaluate(missing.state, [], settings, later(11));
+    assert.equal(stillMissing.state.open['metro:12580'].blindSince, t(0).toISOString());
+    const { state, events } = evaluate(stillMissing.state, [], settings, later(13));
     assert.equal(state.open['metro:12580'], undefined);
     assert.equal(events[0].blind, true);
+  });
+
+  it('preserves an earlier blindSince when a partially-blind area later leaves the list, and clears it on complete recovery', () => {
+    const partial = evaluate(opened(), [candidate(0, { complete: false })], settings, later(1)).state;
+    const missing = evaluate(partial, [], settings, later(2)).state;
+    assert.equal(missing.open['metro:12580'].blindSince, later(1).toISOString());
+    const back = evaluate(missing, [candidate(20_000)], settings, later(3)).state;
+    assert.equal(back.open['metro:12580'].blindSince, undefined);
   });
 });

@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { Candidate } from './alerts/engine.ts';
-import { countyName, metroForCounty } from './geo.ts';
+import { countyName, metroForCounty, stateForFips } from './geo.ts';
 import { metrosFor, placer, statesFor } from './places.ts';
-import { customersOf, directEiaIds, metroByCbsa, metros, odinEiaIds, odinReporters, sources, unmonitored, utilities, utilityByEia, utilityWeightInMetro } from './registry.ts';
+import { customersOf, directEiaIds, metroByCbsa, metros, odinEiaIds, odinReporters, scopedState, sources, unmonitored, utilities, utilityByEia, utilityWeightInMetro } from './registry.ts';
 import { pool } from './sources/http.ts';
 import { type OdinRow, readOdin } from './sources/odin.ts';
 import { readSource, validateReading } from './sources/read.ts';
@@ -68,7 +68,8 @@ interface Polled {
   latencyMs: number;
 }
 
-async function pollSource(source: Source, deadline: Promise<never>): Promise<Polled> {
+async function pollSource(source: Source, deadline: Promise<never>, isTimedOut: () => boolean): Promise<Polled> {
+  if (isTimedOut()) return { source, error: 'Ran out of time this poll', latencyMs: 0 };
   const started = Date.now();
   try {
     const reading = await Promise.race([readSource(source), deadline]);
@@ -139,12 +140,16 @@ export interface CollectResult {
 export async function collect(previous: LastGoodMap, settings: Settings, now: Date): Promise<CollectResult> {
   const started = Date.now();
   let timer: NodeJS.Timeout;
+  let timedOut = false;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('Ran out of time this poll')), COLLECT_BUDGET_MS);
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error('Ran out of time this poll'));
+    }, COLLECT_BUDGET_MS);
   });
   deadline.catch(() => {});
   const [polled, odin] = await Promise.all([
-    pool(sources, CONCURRENCY, (source) => pollSource(source, deadline)),
+    pool(sources, CONCURRENCY, (source) => pollSource(source, deadline, () => timedOut)),
     Promise.race([readOdin(now.getTime()), deadline]).catch((err: Error) => {
       console.error('ODIN failed:', err.message);
       return null;
@@ -186,6 +191,8 @@ export async function collect(previous: LastGoodMap, settings: Settings, now: Da
 
   for (const p of polled) {
     const { source } = p;
+    const scope = scopedState(source);
+    const odinForSource = () => source.eiaIds.flatMap((id) => odinByEia.get(id) ?? []).filter((r) => !scope || stateForFips(r.fips) === scope);
     let health: SourceHealth = 'down';
     let via: UtilityStatus['via'] = 'none';
     let good: LastGood | undefined;
@@ -195,7 +202,7 @@ export async function collect(previous: LastGoodMap, settings: Settings, now: Da
       via = 'direct';
       const prior = previous[source.id];
       const zero = p.reading.customersOut === 0;
-      const odinOut = source.eiaIds.flatMap((id) => odinByEia.get(id) ?? []).reduce((s, r) => s + r.customersOut, 0);
+      const odinOut = odinForSource().reduce((s, r) => s + r.customersOut, 0);
       good = {
         at: now.toISOString(),
         customersOut: p.reading.customersOut,
@@ -223,7 +230,7 @@ export async function collect(previous: LastGoodMap, settings: Settings, now: Da
     }
 
     // A dead direct feed can still be covered by ODIN for the same utility.
-    const odinRows = !good ? source.eiaIds.flatMap((id) => odinByEia.get(id) ?? []) : [];
+    const odinRows = !good ? odinForSource() : [];
     if (odinRows.length) {
       via = 'odin';
       health = 'stale';
@@ -278,9 +285,9 @@ export async function collect(previous: LastGoodMap, settings: Settings, now: Da
       }
     } else if (areas.length > 1) {
       // Always emitted, even at zero, so an open utility alert can resolve. What can't be placed
-      // still needs to raise an alert somewhere, unless it's only that the county report failed.
+      // still needs to raise an alert somewhere, unless resplit already spread it across counties.
       const placed = row.customersOut ? attributedOut / row.customersOut : 1;
-      multiMetroUtility.push({ row, source, unattributed: placed < MIN_PLACED_SHARE && !row.areasMissing ? row.customersOut - attributedOut : 0 });
+      multiMetroUtility.push({ row, source, unattributed: placed < MIN_PLACED_SHARE && !(row.areasMissing && attributedOut > 0) ? row.customersOut - attributedOut : 0 });
     }
   }
 
@@ -371,7 +378,10 @@ export async function collect(previous: LastGoodMap, settings: Settings, now: Da
     for (const s of sources) {
       const ids = s.eiaIds.filter((id) => registry.utilities.includes(id));
       if (!ids.length && !s.metros?.includes(m.cbsa)) continue;
-      const weight = ids.length ? Math.max(...ids.map((id) => utilityWeightInMetro(utilityByEia.get(id)!, registry))) : customersOf(s);
+      const scope = scopedState(s);
+      if (scope && !m.states.includes(scope)) continue;
+      let weight = ids.length ? Math.max(...ids.map((id) => utilityWeightInMetro(utilityByEia.get(id)!, registry))) : customersOf(s);
+      if (scope) weight = Math.min(weight, customersOf(s));
       total += weight;
       const row = rowById.get(s.id);
       if (row?.health !== 'ok' || row.areasMissing) blind += weight;

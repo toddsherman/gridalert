@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { leaveAction, signUpAction, testAction } from '@/app/actions';
 import { BASE_PATH } from '@/lib/site';
 
@@ -54,8 +54,12 @@ async function dropOldWorker(): Promise<void> {
   }
 }
 
-function inTime<T>(work: Promise<T>): Promise<T> {
-  return Promise.race([work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Turning on took too long. Check your connection and try again.')), SIGN_UP_MS))]);
+function inTime<T>(work: Promise<T>, message: string): Promise<T> {
+  let id: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    id = setTimeout(() => reject(new Error(message)), SIGN_UP_MS);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(id));
 }
 
 function Bolt() {
@@ -72,24 +76,59 @@ export function SignUp({ vapidKey }: { vapidKey?: string }) {
   const [busy, setBusy] = useState<'on' | 'off' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<'sending' | 'sent' | null>(null);
+  const testTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const switchId = useId();
   const noteId = useId();
 
+  const clearTestTimer = () => {
+    if (testTimer.current !== null) {
+      clearTimeout(testTimer.current);
+      testTimer.current = null;
+    }
+  };
+
+  useEffect(() => clearTestTimer, []);
+
   useEffect(() => {
+    let active = true;
     (async () => {
       // iPhone lets a site send alerts only once it's on the Home Screen.
-      if (onIOS() && !onHomeScreen()) return setStatus('install');
-      if (!vapidKey || !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return setStatus('unsupported');
+      if (onIOS() && !onHomeScreen()) {
+        setStatus('install');
+        return;
+      }
+      if (!vapidKey || !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+        setStatus('unsupported');
+        return;
+      }
       await dropOldWorker().catch(() => {});
-      if (Notification.permission === 'denied') return setStatus('blocked');
-      const reg = await inTime(registration());
-      setStatus((await reg.pushManager.getSubscription()) ? 'on' : 'off');
-    })().catch(() => setStatus('unsupported'));
+      if (!active) return;
+      if (Notification.permission === 'denied') {
+        setStatus('blocked');
+        return;
+      }
+      const sub = await inTime(
+        registration().then((reg) => reg.pushManager.getSubscription()),
+        'Checking alerts took too long. Try reloading.',
+      );
+      if (!active) return;
+      setStatus(sub ? 'on' : 'off');
+    })().catch(() => {
+      if (!active) return;
+      setStatus('off');
+      setError("Couldn't check alert status right now. Try reloading.");
+    });
+    return () => {
+      active = false;
+    };
   }, [vapidKey]);
 
   const turnOn = async () => {
     setBusy('on');
     setError(null);
+    let created: PushSubscription | null = null;
+    let abandoned = false;
+    const dropCreated = () => created?.unsubscribe().catch(() => {});
     try {
       // Safari asks only during a tap, so this comes before anything else is awaited.
       const permission = await Notification.requestPermission();
@@ -100,17 +139,30 @@ export function SignUp({ vapidKey }: { vapidKey?: string }) {
       const { sub, result } = await inTime(
         (async () => {
           const reg = await registration();
-          const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(vapidKey!) }));
+          let sub = await reg.pushManager.getSubscription();
+          if (!sub) {
+            if (abandoned) throw new Error('Turning on took too long. Check your connection and try again.');
+            sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(vapidKey!) });
+            if (abandoned) {
+              await sub.unsubscribe().catch(() => {});
+              throw new Error('Turning on took too long. Check your connection and try again.');
+            }
+            created = sub;
+          }
+          if (abandoned) throw new Error('Turning on took too long. Check your connection and try again.');
           return { sub, result: await signUpAction(JSON.parse(JSON.stringify(sub))) };
         })(),
+        'Turning on took too long. Check your connection and try again.',
       );
       if ('error' in result) {
-        await sub.unsubscribe();
+        await sub.unsubscribe().catch(() => {});
         setError(result.error);
         return;
       }
       setStatus('on');
     } catch (err) {
+      abandoned = true;
+      await dropCreated();
       if (Notification.permission === 'denied') setStatus('blocked');
       else setError((err as Error).message);
     } finally {
@@ -121,13 +173,20 @@ export function SignUp({ vapidKey }: { vapidKey?: string }) {
   const turnOff = async () => {
     setBusy('off');
     setError(null);
+    clearTestTimer();
     setTest(null);
     try {
-      const sub = await (await inTime(registration())).pushManager.getSubscription();
-      if (sub) {
-        await leaveAction(sub.endpoint);
-        await sub.unsubscribe();
-      }
+      await inTime(
+        (async () => {
+          const reg = await registration();
+          const sub = await reg.pushManager.getSubscription();
+          if (sub) {
+            await leaveAction(sub.endpoint);
+            await sub.unsubscribe();
+          }
+        })(),
+        'Turning off took too long. Check your connection and try again.',
+      );
       setStatus('off');
     } catch (err) {
       setError((err as Error).message);
@@ -140,13 +199,19 @@ export function SignUp({ vapidKey }: { vapidKey?: string }) {
     setTest('sending');
     setError(null);
     try {
-      const sub = await (await inTime(registration())).pushManager.getSubscription();
+      const sub = await inTime(
+        registration().then((reg) => reg.pushManager.getSubscription()),
+        'Sending the test took too long. Check your connection and try again.',
+      );
       if (!sub) {
         setStatus('off');
         setTest(null);
         return;
       }
-      const result = await inTime(testAction(JSON.parse(JSON.stringify(sub))));
+      const result = await inTime(
+        testAction(JSON.parse(JSON.stringify(sub))),
+        'Sending the test took too long. Check your connection and try again.',
+      );
       if ('error' in result) {
         if (result.gone) {
           await sub.unsubscribe().catch(() => {});
@@ -157,7 +222,11 @@ export function SignUp({ vapidKey }: { vapidKey?: string }) {
         return;
       }
       setTest('sent');
-      setTimeout(() => setTest(null), TEST_REST_MS);
+      clearTestTimer();
+      testTimer.current = setTimeout(() => {
+        testTimer.current = null;
+        setTest(null);
+      }, TEST_REST_MS);
     } catch (err) {
       setError((err as Error).message);
       setTest(null);

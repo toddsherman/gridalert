@@ -64,6 +64,21 @@ describe('verified', () => {
     assert.equal(verified([raw({ speaker: 'The Associated Press', speakerType: 'reporter' })], [article], AT).kept.length, 1);
   });
 
+  it('accepts short utility and agency acronyms as whole words, without matching filler words or substrings', () => {
+    const fpl = { ...article, text: 'FPL said a transformer at the Midtown substation failed on Sunday afternoon.' };
+    assert.equal(verified([raw({ speaker: 'FPL' })], [fpl], AT).kept.length, 1);
+    const fbi = { ...article, text: 'The FBI said a transformer at the Midtown substation failed during an investigation.' };
+    assert.equal(verified([raw({ speaker: 'FBI', speakerType: 'government' as const })], [fbi], AT).kept.length, 1);
+    const pge = { ...article, text: 'PG&E said a transformer at the Midtown substation failed on Sunday.' };
+    assert.equal(verified([raw({ speaker: 'PG&E' })], [pge], AT).kept.length, 1);
+    // Must not match inside a longer word ("scene" contains "sce").
+    const scene = { ...article, text: 'Crews at the scene said a transformer at the Midtown substation failed.' };
+    assert.equal(verified([raw({ speaker: 'SCE' })], [scene], AT).rejected, 1);
+    // Must not match lowercase filler words like "the" or "man".
+    const filler = { ...article, text: 'The man saw a transformer at the Midtown substation failed.' };
+    assert.equal(verified([raw({ speaker: 'the man' })], [filler], AT).rejected, 1);
+  });
+
   it('caps what a page can put on the site', () => {
     const { kept } = verified([raw({ claim: 'c'.repeat(5_000), speaker: `Lee Smith ${'x'.repeat(5_000)}` })], [article], AT);
     assert.equal(kept[0].claim.length, 300);
@@ -129,6 +144,18 @@ describe('following links', () => {
   it('skips a page too large to read, and carries on', async () => {
     serve({ 'https://news.example.com/big': new Response('x'.repeat(5 * 1024 * 1024)), 'https://news.example.com/ok': new Response(page) });
     assert.deepEqual((await readArticles(['big', 'ok'].map((p) => ({ url: `https://news.example.com/${p}`, source: 'x' })))).map((a) => a.url), ['https://news.example.com/ok']);
+  });
+
+  it('cancels response bodies on redirect hops and non-ok responses', async () => {
+    const cancelled: string[] = [];
+    const tracked = (label: string, init: ResponseInit) =>
+      new Response(new ReadableStream({ cancel() { cancelled.push(label); } }), init);
+    serve({
+      'https://news.example.com/redir': tracked('redir', { status: 302, headers: { location: 'https://news.example.com/fail' } }),
+      'https://news.example.com/fail': tracked('fail', { status: 403 }),
+    });
+    assert.deepEqual(await readArticles([{ url: 'https://news.example.com/redir', source: 'x' }]), []);
+    assert.deepEqual(cancelled, ['redir', 'fail']);
   });
 });
 

@@ -45,7 +45,10 @@ async function request(url: string, init: { headers?: Record<string, string>; bo
     redirect: 'follow',
     cache: 'no-store',
   });
-  if (!res.ok) throw new FetchError(`HTTP ${res.status} from ${new URL(url).host}`, res.status);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new FetchError(`HTTP ${res.status} from ${new URL(url).host}`, res.status);
+  }
   return res;
 }
 
@@ -67,6 +70,11 @@ export async function getText(url: string, init?: { headers?: Record<string, str
 
 export async function getBytes(url: string, init?: { headers?: Record<string, string> }): Promise<Buffer> {
   return readBody(await request(url, init));
+}
+
+export async function getRange(url: string, start: number, end: number): Promise<{ status: number; body: Buffer }> {
+  const res = await request(url, { headers: { range: `bytes=${start}-${end}` } });
+  return { status: res.status, body: await readBody(res) };
 }
 
 export async function pool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -130,7 +138,7 @@ export function safeUrl(text: string): string | null {
   }
   if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) return null;
   // The URL parser has already turned hex and decimal forms into dotted ones.
-  const host = url.hostname.toLowerCase();
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '');
   if (!host.includes('.') || host.startsWith('[') || /^[\d.]+$/.test(host) || INTERNAL_NAME.test(host)) return null;
   return url.href;
 }

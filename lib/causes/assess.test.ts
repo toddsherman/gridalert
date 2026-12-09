@@ -103,11 +103,12 @@ describe('wind gusts', () => {
     assert.equal(found({ weather: [warning('Wind Advisory', { start: start + 3 * HOUR, end: start + 4 * HOUR })], gusts: [gust()] })[0].strong, false);
   });
 
-  it('only claims the check where there are stations and the feed answered', () => {
+  it('only claims the check where there are stations and both gust and weather feeds answered', () => {
     assert.ok(assess(windy, quiet).checked.includes('gusts during a Wind Advisory'));
     assert.ok(!assess(area, quiet).checked.includes('gusts during a Wind Advisory'));
     assert.ok(!assess({ ...area, stations: new Set() }, quiet).checked.includes('gusts during a Wind Advisory'));
     assert.ok(!assess(windy, { ...quiet, gusts: null }).checked.includes('gusts during a Wind Advisory'));
+    assert.ok(!assess(windy, { ...quiet, weather: null }).checked.includes('gusts during a Wind Advisory'));
   });
 });
 

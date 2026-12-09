@@ -169,8 +169,8 @@ export function parseGusts(rows: any): GustReading[] {
 export function parseFires(doc: any): Wildfire[] {
   return (doc?.features ?? [])
     .map((f: any) => f.attributes ?? {})
-    .filter((a: any) => a.POOFips && a.FireDiscoveryDateTime)
-    .map((a: any) => ({ name: String(a.IncidentName ?? 'Unnamed fire'), fips: String(a.POOFips), acres: Number(a.IncidentSize) || 0, discoveredAt: Number(a.FireDiscoveryDateTime) }));
+    .filter((a: any) => String(a.POOFips ?? '').trim() && a.FireDiscoveryDateTime)
+    .map((a: any) => ({ name: String(a.IncidentName ?? 'Unnamed fire'), fips: String(a.POOFips).trim().padStart(5, '0'), acres: Number(a.IncidentSize) || 0, discoveredAt: Number(a.FireDiscoveryDateTime) }));
 }
 
 export function parseQuakes(doc: any): Quake[] {
@@ -211,6 +211,7 @@ async function readWeatherPages(url: string): Promise<WeatherAlert[]> {
  * readThrough is the last successful read, so warnings issued during an NWS outage are found.
  */
 export async function readWeatherAlerts(states: string[], now: Date, readThrough = now.getTime()): Promise<WeatherAlert[]> {
+  if (!states.length) return [];
   const area = `area=${states.join(',')}`;
   const from = Math.max(Math.min(now.getTime(), readThrough) - WEATHER_LOOKBACK_MS, now.getTime() - WEATHER_MAX_LOOKBACK_MS);
   const [active, recent] = await Promise.allSettled([
@@ -268,7 +269,7 @@ export async function readGusts(stations: string[]): Promise<GustReading[]> {
     twice(async () => {
       // The feed answers with an empty body when these stations have nothing to report.
       const text = await getText(`${METAR}?ids=${ids.join(',')}&format=json&hours=${GUST_HOURS}`, { timeoutMs: FLAKY_TIMEOUT_MS });
-      if (!text) return [];
+      if (!text.trim()) return [];
       const rows = JSON.parse(text);
       expectShape(Array.isArray(rows) && (!rows.length || rows.some((r) => r?.rawOb)), 'METAR reports');
       return parseGusts(rows);

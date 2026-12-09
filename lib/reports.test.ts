@@ -14,15 +14,23 @@ const BIG = 'More than 120,000 without power in Houston after sudden outage';
 describe('reportedSize', () => {
   it('reads counts written as digits, with K, or in words', () => {
     assert.equal(reportedSize('More than 120,000 without power in Houston'), 120_000);
+    assert.equal(reportedSize('50000 customers without power in Houston'), 50_000);
     assert.equal(reportedSize('Outage leaves 85K customers in the dark'), 85_000);
     assert.equal(reportedSize('1.2 million lose power across Harris County'), 1_200_000);
     assert.equal(reportedSize('Tens of thousands without power in Houston'), 20_000);
     assert.equal(reportedSize('Massive blackout hits downtown Houston'), 20_000);
   });
 
-  it('ignores years, small counts and headlines that give no size', () => {
+  it('ignores years, dollar amounts, bare decimals, small counts and headlines that give no size', () => {
     assert.equal(reportedSize('Houston power outage: what we know'), 0);
     assert.equal(reportedSize('Remembering the 2021 Houston blackout'), 0);
+    assert.equal(reportedSize('Outage costs reach $50,000 in Houston'), 0);
+    assert.equal(reportedSize('Utility fined $250,000 after Houston blackout'), 0);
+    assert.equal(reportedSize('Storm causes $2 million in damages to Houston power lines'), 0);
+    assert.equal(reportedSize('Repairs estimated at USD 1.5 million after blackout'), 0);
+    assert.equal(reportedSize('Utility gets $500K grant for Houston grid'), 0);
+    assert.equal(reportedSize('$2 million in storm damage as 35,000 lose power in Houston'), 35_000);
+    assert.equal(reportedSize('Frequency reading 12345.67 recorded during outage'), 0);
     assert.equal(reportedSize('Crash knocks out power to 1,200 homes'), 1_200);
     assert.equal(reportedSize('Thousands without power in Houston'), 0);
   });
@@ -95,5 +103,20 @@ describe('findReports', () => {
 
   it('leaves metros that can be seen alone', async () => {
     assert.deepEqual((await findReports({}, [], { through: NOW, items: two }, new Date(NOW), quiet)).events, []);
+  });
+
+  it('passes relevant grid operators for the metro into cause checks', async () => {
+    const seen: Array<{ areaOps: string[]; argOps: string[] }> = [];
+    const spy: Parameters<typeof findReports>[4] = async (area, _states, _stations, operators) => {
+      seen.push({ areaOps: [...(area.operators ?? [])], argOps: operators });
+      return { checked: ['storm warnings', 'grid operator notices'] };
+    };
+    const nolaStory: NewsItem = { at: NOW - HOUR, source: 'wwltv.com', url: 'https://wwltv.com/1', title: '100,000 without power in New Orleans', places: [{ name: 'New Orleans', state: 'LA', lat: 29.95, lon: -90.07 }] };
+    const phxStory: NewsItem = { at: NOW - HOUR, source: 'azcentral.com', url: 'https://azcentral.com/1', title: '100,000 without power in Phoenix', places: [{ name: 'Phoenix', state: 'AZ', lat: 33.45, lon: -112.07 }] };
+    await findReports({}, [{ cbsa: '35380', coverage: 0.1 }, { cbsa: '38060', coverage: 0.1 }], { through: NOW, items: [nolaStory, phxStory] }, new Date(NOW), spy);
+    assert.deepEqual(seen, [
+      { areaOps: ['MISO'], argOps: ['MISO'] },
+      { areaOps: [], argOps: [] },
+    ]);
   });
 });

@@ -61,3 +61,19 @@ it('refuses a row with no count, rather than reading nobody out', async () => {
   stubFeed([{ utility_id: '803', name: 'A,803', communitydescriptor: '4025' }]);
   await assert.rejects(readOdin(NOW), /metersaffected is missing/);
 });
+
+it('trims and lowercases utility slugs and skips rows with invalid FIPS', async () => {
+  stubFeed([
+    { utility_id: ' PugetSoundEnergy ', name: 'PSE', communitydescriptor: ' 53073 ', metersaffected: 12 },
+    { utility_id: 'AVISTA', name: 'Avista', communitydescriptor: '4025', metersaffected: 5 },
+    { utility_id: '803', name: 'Missing FIPS', communitydescriptor: '', metersaffected: 9 },
+    { utility_id: '803', name: 'Null FIPS', communitydescriptor: null, metersaffected: 4 },
+    { utility_id: '803', name: 'Bad FIPS', communitydescriptor: 'ABC', metersaffected: 2 },
+    { utility_id: '803', name: 'Short FIPS', communitydescriptor: '123', metersaffected: 2 },
+  ]);
+  const rows = await readOdin(NOW);
+  assert.deepEqual(rows.map((r) => [r.eiaId, r.fips, r.customersOut]), [
+    [15500, '53073', 12],
+    [20169, '04025', 5],
+  ]);
+});

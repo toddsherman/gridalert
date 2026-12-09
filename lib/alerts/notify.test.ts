@@ -97,6 +97,25 @@ it('matches services by their exact host', () => {
   assert.deepEqual(JSON.parse(webhookRequest('https://notslack.com/hook', m).body), m);
 });
 
+it('truncates Discord webhook content to 2,000 characters', () => {
+  const short = { title: 'T', body: 'a'.repeat(100), url: 'https://x.test/a' };
+  assert.equal(JSON.parse(webhookRequest('https://discord.com/api/webhooks/a', short).body).content, `T\n${'a'.repeat(100)}\nhttps://x.test/a`);
+  const long = { title: 'T', body: 'a'.repeat(2500), url: 'https://x.test/a' };
+  const discord = JSON.parse(webhookRequest('https://discord.com/api/webhooks/a', long).body).content as string;
+  assert.equal(discord.length, 2000);
+  assert.ok(discord.endsWith('…'));
+  const legacy = JSON.parse(webhookRequest('https://discordapp.com/api/webhooks/a', long).body).content as string;
+  assert.equal(legacy.length, 2000);
+  assert.ok(legacy.endsWith('…'));
+});
+
+it('recognizes ntfy webhooks even when the URL includes a port', () => {
+  const m = { title: 'Power outage: Test', body: 'B', url: 'https://x.test/a', urgent: true };
+  assert.equal(webhookRequest('https://ntfy.sh:8443/topic', m).headers.title, 'Power outage: Test');
+  assert.equal(webhookRequest('https://ntfy.sh:8443/topic', m).headers.priority, 'high');
+  assert.equal(webhookRequest('https://ntfy.example.com:8080/topic', m).headers.title, 'Power outage: Test');
+});
+
 it('says when an alert closed for want of data rather than calling it restored', () => {
   const m = formatEvent(event({ kind: 'resolved', blind: true, detail: 'No complete reading for 12 hours.' }));
   assert.match(m.title, /^Closed with no reading/);
@@ -156,6 +175,12 @@ describe('checkIn', () => {
     assert.equal(await checkIn({ ...DEFAULT_SETTINGS, webhookUrl: 'https://hooks.slack.com/x' }), false);
     assert.equal(await checkIn(DEFAULT_SETTINGS), false);
     assert.equal(calls.length, 0);
+  });
+
+  it('checks in to ntfy URLs that include an explicit port', async () => {
+    const calls = capture();
+    assert.equal(await checkIn({ ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.sh:8443/my-topic' }), true);
+    assert.equal(calls[0].url, 'https://ntfy.sh:8443/my-topic/gridalert-heartbeat');
   });
 });
 

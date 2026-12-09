@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { countyName, isCountyName, metroForCounty, normalizeCounty, resolveCounty, resolveReportCounty, withOldCodes } from './geo.ts';
+import { countyName, isCountyName, metroForCounty, normalizeCounty, resolveCounty, resolveReportCounty, stateForFips, withOldCodes } from './geo.ts';
 
 it('normalizes the spellings feeds use', () => {
   assert.equal(normalizeCounty('Prince George\'s County'), normalizeCounty("PRINCE GEORGE'S"));
@@ -79,4 +79,17 @@ it('does not guess at a marine zone or a short name that matches nothing', () =>
 it('knows a county name even when it can not say which county', () => {
   assert.ok(isCountyName('Rockingham', ['VA', 'NC']));
   assert.ok(!isCountyName('Jonesborough', ['TN']));
+});
+
+it('maps county FIPS prefixes to US state abbreviations', () => {
+  assert.equal(stateForFips('01001'), 'AL');
+  assert.equal(stateForFips('06093'), 'CA');
+  assert.equal(stateForFips('11001'), 'DC');
+  assert.equal(stateForFips('16051'), 'ID');
+  assert.equal(stateForFips('41051'), 'OR');
+  assert.equal(stateForFips('49035'), 'UT');
+  assert.equal(stateForFips('53005'), 'WA');
+  assert.equal(stateForFips('56037'), 'WY');
+  assert.equal(stateForFips('99001'), undefined);
+  assert.equal(stateForFips(''), undefined);
 });

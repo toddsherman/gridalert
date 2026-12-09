@@ -54,8 +54,10 @@ const plain = (html: string) => html.replace(/<br\s*\/?>/gi, '\n').replace(/<[^<
 /** A local wall-clock time, "2026-11-01T14:00:00", as an instant. */
 function localTime(text: string, timeZone: string): number {
   const guess = Date.parse(`${text}Z`);
-  const shown = new Date(guess).toLocaleString('sv-SE', { timeZone }).replace(' ', 'T');
-  return guess + (guess - Date.parse(`${shown}Z`));
+  if (!Number.isFinite(guess)) return NaN;
+  const offset = (at: number) => at - Date.parse(`${new Date(at).toLocaleString('sv-SE', { timeZone }).replace(' ', 'T')}Z`);
+  const first = guess + offset(guess);
+  return guess + offset(first);
 }
 
 /** Michigan is in both: its upper peninsula is North, and the lower, with Detroit, is Central. */
@@ -92,9 +94,10 @@ export function parseMiso(groups: Array<{ notifications?: MisoNotification[] }>)
     // EEA 3 means cuts are imminent or under way, so it takes the notice itself to say which.
     const level = /\bEEA[ -]?3\b/i.test(title) && CUT.test(body) ? 'cut' : levelOf(title);
     if (!level) return [];
-    const times = [...body.matchAll(/(\d\d\/\d\d\/\d{4}) (\d\d:\d\d) EST/g)].map((m) => misoTime(m[1], m[2]));
-    const published = Date.parse(String(n.publishDateUnformatted).replace(/\+00:00$/, '-05:00'));
+    const times = [...body.matchAll(/(\d\d\/\d\d\/\d{4}) (\d\d:\d\d) EST/g)].map((m) => misoTime(m[1], m[2])).filter(Number.isFinite);
+    const published = Date.parse(String(n.publishDateUnformatted ?? '').replace(/\+00:00$/, '-05:00'));
     const start = times[0] ?? published;
+    if (!Number.isFinite(start)) return [];
     const regions = body.match(/Affected Region\(s\):\s*([^\n]*?)(?: - |\n|$)/)?.[1] ?? '';
     const states = Object.entries(MISO_STATES).flatMap(([name, list]) => (regions.includes(name) ? list : []));
     return [{ operator: 'MISO', title, level, start, end: times[1] ?? start + DEFAULT_SPAN_MS, states, url: misoLink(n.permanentLinkUrl) }];
@@ -179,7 +182,7 @@ export function parseNyiso(csv: string): OperatorNotice[] {
 export function parseCaiso(doc: { CurrentEvents?: Array<Record<string, unknown>> }, now: number): OperatorNotice[] {
   return (doc?.CurrentEvents ?? []).flatMap((event): OperatorNotice[] => {
     const values = Object.values(event).filter((v): v is string => typeof v === 'string');
-    const title = values.find((v) => levelOf(v)) ?? '';
+    const title = values.find((v) => levelOf(v) === 'cut') ?? values.find((v) => levelOf(v)) ?? '';
     const level = levelOf(title);
     if (!level) return [];
     const times = values.filter((v) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(v)).map((v) => localTime(v, PACIFIC));
@@ -223,7 +226,7 @@ export async function readNotices(operator: string, now: Date): Promise<Operator
       return parseCaiso(doc, at);
     }
     case 'ISNE': {
-      const url = `${ISONE_PAGE}?year=${now.getUTCFullYear()}`;
+      const url = `${ISONE_PAGE}?year=${easternDay(at).slice(0, 4)}`;
       const html = await getText(url);
       expectShape(html.includes('PowerSystemConditions-Table'), 'ISO-NE status page');
       return parseIsoNe(html, at, url);

@@ -136,7 +136,7 @@ export function evaluate(prev: EngineState, candidates: Candidate[], settings: S
   for (const [key, a] of Object.entries(prev.open)) {
     if (seen.has(key)) continue;
     if (now.getTime() - Date.parse(a.lastSeenAt) >= BLIND_CLOSE_MS) events.push(closedBlind(a));
-    else open[key] = a;
+    else open[key] = { ...a, blindSince: a.blindSince ?? a.lastSeenAt };
   }
 
   return { state: { open, pending, trail }, events };

@@ -4,8 +4,13 @@ import { notFound } from 'next/navigation';
 import { HealthBadge } from '@/components/Status';
 import { TrendChart } from '@/components/TrendChart';
 import { getCachedSettings, getHistory, getOpenAlerts, getSnapshot } from '@/lib/data';
-import { compact, num, plural, spanLabel } from '@/lib/format';
-import { metroByCbsa, utilityByEia } from '@/lib/registry';
+import { compact, eastern, num, plural, spanLabel } from '@/lib/format';
+import { metroByCbsa, sources, utilityByEia } from '@/lib/registry';
+
+const sourceState = new Map<string, string>();
+for (const s of sources) {
+  if ('state' in s.config && s.config.state) sourceState.set(s.id, s.config.state);
+}
 
 export const revalidate = 60;
 
@@ -29,16 +34,29 @@ export default async function MetroPage({ params }: PageProps<'/metros/[cbsa]'>)
 
   const alert = open.find((a) => a.key === `metro:${cbsa}`);
   const series = history?.metros[cbsa] ?? [];
-  const t = (history?.t ?? []).slice(-series.length);
+  const t = series.length ? (history?.t ?? []).slice(-series.length) : [];
   const people = series.map((c) => Math.round(c * settings.peoplePerCustomer));
   const countyMax = Math.max(...metro.counties.map((c) => c.customersOut), 1);
+
+  const metroUtilityById = new Map(metro.utilities.map((x) => [x.id, x]));
+  const metroStates = new Set(metro.states);
 
   // Every utility EIA says serves this metro, joined to its live feed status.
   const serving = registry.utilities.flatMap((eia) => {
     const u = utilityByEia.get(eia);
     if (!u) return [];
-    const feed = snapshot.utilities.find((row) => row.eiaIds.includes(eia));
-    return [{ eia, name: u.name, customers: u.customers, feed, outHere: metro.utilities.find((x) => x.id === feed?.id)?.customersOut ?? 0 }];
+    const eiaFeeds = snapshot.utilities.filter((row) => row.eiaIds.includes(eia));
+    const feeds =
+      eiaFeeds.length <= 1
+        ? eiaFeeds
+        : eiaFeeds.filter((row) => {
+            if (metroUtilityById.has(row.id)) return true;
+            const st = sourceState.get(row.id);
+            return st !== undefined && metroStates.has(st);
+          });
+    const outHere = feeds.reduce((sum, row) => sum + (metroUtilityById.get(row.id)?.customersOut ?? 0), 0);
+    const feed = feeds.find((row) => metroUtilityById.has(row.id)) ?? feeds.find((row) => sourceState.get(row.id) === metro.states[0]) ?? feeds[0];
+    return [{ eia, name: u.name, customers: u.customers, feed, outHere }];
   });
 
   return (
@@ -60,7 +78,7 @@ export default async function MetroPage({ params }: PageProps<'/metros/[cbsa]'>)
           <p className="mt-1 text-sm text-ink-2">{plural(metro.customersOut, 'customer')} out</p>
         </div>
         <p className="text-sm text-ink-2">
-          {alert ? `Alert open since ${new Date(alert.openedAt).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}, peak about ${num(alert.peakPeople)} people` : `Below the ${num(settings.thresholdPeople)}-person alert level`}
+          {alert ? `Alert open since ${eastern(alert.openedAt)} ET, peak about ${num(alert.peakPeople)} people` : `Below the ${num(settings.thresholdPeople)}-person alert level`}
         </p>
       </section>
 

@@ -3,6 +3,7 @@ import windStationsJson from '../data/wind-stations.json' with { type: 'json' };
 import { assess, type CauseArea } from './causes/assess.ts';
 import { gatherWorld } from './causes/feeds.ts';
 import { isAbout, namesArea, type NewsArea, type NewsItem, type NewsLog, outletOf } from './causes/news.ts';
+import { operatorsFor } from './causes/operators.ts';
 import { eastern, orList } from './format.ts';
 import { withOldCodes } from './geo.ts';
 import { metroByCbsa, type RegistryMetro } from './registry.ts';
@@ -42,16 +43,18 @@ const WORD_SIZES: Array<[RegExp, number]> = [
   [/\b(?:massive|widespread|citywide|city-wide|major) (?:power )?(?:outage|blackout)/i, LARGE_REPORT],
 ];
 const COUNTED = /(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s?(k\b|thousand|million)?/gi;
+const CURRENCY_BEFORE = /(?:\$\s*|\busd\s*)$/i;
 
-/** The largest number of customers a headline claims, or 0 if it doesn't say. Years and small counts don't qualify. */
+/** The largest number of customers a headline claims, or 0 if it doesn't say. Years, dollar amounts and small counts don't qualify. */
 export function reportedSize(title: string): number {
   let size = 0;
   for (const [pattern, value] of WORD_SIZES) if (pattern.test(title)) size = Math.max(size, value);
   for (const m of title.matchAll(COUNTED)) {
+    if (CURRENCY_BEFORE.test(title.slice(0, m.index))) continue;
     const unit = m[2]?.toLowerCase();
+    // A bare four-digit number is as likely a year as a count, and bare decimals aren't customer counts.
+    if (!unit && !m[1].includes(',') && (m[1].includes('.') || m[1].length < 5)) continue;
     const n = Number(m[1].replaceAll(',', '')) * (unit === 'million' ? 1_000_000 : unit ? 1_000 : 1);
-    // A bare four-digit number is as likely a year as a count.
-    if (!unit && !m[1].includes(',')) continue;
     size = Math.max(size, n);
   }
   return size;
@@ -100,7 +103,9 @@ export function largeReports(metro: RegistryMetro, items: NewsItem[], now: numbe
 
 function causeAreaOf(metro: RegistryMetro, firstStory: number): CauseArea {
   const fips = metro.counties.flatMap((c) => withOldCodes(c.fips));
-  return { fips: new Set(fips), points: fips.flatMap((f) => (centroids[f] ? [centroids[f]] : [])), stations: new Set(windStations[metro.cbsa] ?? []), states: new Set(metro.counties.map((c) => c.state)), start: firstStory - CAUSE_LOOKBACK_MS, end: firstStory };
+  const states = new Set(metro.counties.map((c) => c.state));
+  const operators = new Set(metro.utilities.flatMap((id) => [...states].flatMap((state) => operatorsFor(id, state))));
+  return { fips: new Set(fips), points: fips.flatMap((f) => (centroids[f] ? [centroids[f]] : [])), stations: new Set(windStations[metro.cbsa] ?? []), operators, states, start: firstStory - CAUSE_LOOKBACK_MS, end: firstStory };
 }
 
 function noticeOf(report: Report, coverage: number, checked: string[], stormsRead: boolean, at: string): AlertEvent {
@@ -122,7 +127,7 @@ export async function findReports(
   blind: Array<Pick<MetroStatus, 'cbsa' | 'coverage'>>,
   news: NewsLog,
   now: Date,
-  checkCauses: (area: CauseArea, states: string[], stations: string[]) => Promise<{ strong?: string; checked: string[] }>,
+  checkCauses: (area: CauseArea, states: string[], stations: string[], operators: string[]) => Promise<{ strong?: string; checked: string[] }>,
 ): Promise<{ doc: ReportsDoc; events: AlertEvent[] }> {
   const at = now.toISOString();
   const next: ReportsDoc = Object.fromEntries(Object.entries(doc).filter(([, r]) => now.getTime() - Date.parse(r.firstAt) < EPISODE_MS));
@@ -138,7 +143,7 @@ export async function findReports(
     let report: Report = { cbsa, label: metro.name, firstAt: prior?.firstAt ?? at, stories };
 
     const area = causeAreaOf(metro, Date.parse(stories[0].at));
-    const { strong, checked } = await checkCauses(area, [...(area.states ?? [])], [...(area.stations ?? [])]);
+    const { strong, checked } = await checkCauses(area, [...(area.states ?? [])], [...(area.stations ?? [])], [...(area.operators ?? [])]);
     const stormsRead = checked.includes('storm warnings');
     if (strong) report = { ...report, explainedBy: strong };
     else if (stormsRead || now.getTime() - Date.parse(report.firstAt) >= STORM_WAIT_MS) {
@@ -150,8 +155,8 @@ export async function findReports(
   return { doc: next, events };
 }
 
-async function readCauses(area: CauseArea, states: string[], stations: string[], now: Date) {
-  const world = await gatherWorld(states, stations, [], now, area.start);
+async function readCauses(area: CauseArea, states: string[], stations: string[], operators: string[], now: Date) {
+  const world = await gatherWorld(states, stations, operators, now, area.start);
   const { evidence, checked } = assess(area, world);
   return { strong: evidence.find((e) => e.strong)?.label, checked };
 }
@@ -163,7 +168,7 @@ export async function refreshReports(metros: MetroStatus[], now: Date): Promise<
   const news = (await readDoc<NewsLog>(PATHS.news, { fresh: true }))?.value;
   if (!news?.items.length) return [];
   const stored = (await readDoc<ReportsDoc>(PATHS.reports, { fresh: true }))?.value ?? {};
-  const { doc, events } = await findReports(stored, blind, news, now, (area, states, stations) => readCauses(area, states, stations, now));
+  const { doc, events } = await findReports(stored, blind, news, now, (area, states, stations, operators) => readCauses(area, states, stations, operators, now));
   if (JSON.stringify(doc) !== JSON.stringify(stored)) await writeDoc(PATHS.reports, doc);
   return events;
 }

@@ -79,9 +79,11 @@ function announcement(members: Blackout[], settings: Settings): string {
   const first = new Date(Math.min(...starts)).toISOString();
   const shared = sharedPlatform(members);
   const steady = members.filter((b) => readingSteady(b.reading, settings.simultaneousCustomers));
+  const commonChecked = [...new Set(members[0].checked)].filter((c) => members.every((b) => b.checked.includes(c)));
   const lines = [
     `${members.length} unrelated areas started within ${minutes} minutes, the first at ${eastern(first)} ET.`,
-    `No ${orList(members[0].checked)} found in any of them.`,
+    commonChecked.length ? `No ${orList(commonChecked)} found in any of them.` : '',
+    commonChecked.includes('storm warnings') ? '' : 'Storm warnings could not be read for every area, so a storm is not ruled out.',
     `Utilities: ${members.flatMap((b) => b.utilities.slice(0, 1).map((u) => u.name)).join(', ')}.`,
     shared ? `All of these reach us through ${shared}, so a fault there is possible.` : '',
     steady.length ? `The count in ${areaNames(steady)} has not moved, so that may be a false reading.` : '',
@@ -125,7 +127,13 @@ export function findSimultaneous(prev: SimultaneousOutage[], blackouts: Blackout
     if (left.length >= need) {
       // Ordinary outages aren't sent, so this is the only word that it's over.
       if (next.restoredAt || !members.every((b) => b.resolvedAt)) return next;
-      events.push(event('resolved', outage.id, outage.startedAt, members, '', at));
+      const blind = members.filter((b) => b.blindSince);
+      const detail = blind.length === members.length
+        ? "Data stopped for these areas and never came back, so it isn't known whether the power is back."
+        : blind.length
+          ? `Data stopped for ${areaNames(blind)} and never came back, so it isn't known whether the power is back there.`
+          : '';
+      events.push({ ...event('resolved', outage.id, outage.startedAt, members, detail, at), ...(blind.length > 0 && { blind: true }) });
       return { ...next, restoredAt: at };
     }
     const explained = members.filter((b) => b.cause === 'explained' || !counts(b, settings));

@@ -5,9 +5,11 @@ class PreconditionFailed extends Error {}
 
 let doc: { value: unknown; etag: string } | null;
 let version: number;
+let swapCalls: number;
 /** Endpoints and the status their push service answers with. */
 let answers: Record<string, number>;
 let payloads: string[];
+let sendHook: ((endpoint: string) => Promise<void> | void) | null;
 /** Runs once, just after the next read, to play another request landing in between. */
 let meanwhile: (() => void) | null;
 
@@ -21,6 +23,7 @@ const store = {
     return seen;
   },
   swapDoc: async (_path: string, value: unknown, etag: string | null) => {
+    swapCalls++;
     if ((doc?.etag ?? null) !== etag) throw new PreconditionFailed();
     doc = { value: structuredClone(value), etag: String(++version) };
     return doc.etag;
@@ -28,15 +31,19 @@ const store = {
   PATHS: { push: 'push' },
 };
 
+const mockModule = (specifier: string, exports: Record<string, unknown>) =>
+  mock.module(specifier, { exports } as Parameters<typeof mock.module>[1]);
+
 let push: typeof import('./push.ts');
 
 before(async () => {
-  mock.module('@vercel/blob', { namedExports: { BlobPreconditionFailedError: PreconditionFailed } });
-  mock.module('../store.ts', { namedExports: store });
-  mock.module('web-push', {
-    defaultExport: {
+  mockModule('@vercel/blob', { BlobPreconditionFailedError: PreconditionFailed });
+  mockModule('../store.ts', store);
+  mockModule('web-push', {
+    default: {
       setVapidDetails: () => {},
       sendNotification: async (sub: { endpoint: string }, text: string) => {
+        await sendHook?.(sub.endpoint);
         payloads.push(text);
         const status = answers[sub.endpoint] ?? 201;
         if (status >= 300) throw Object.assign(new Error(`HTTP ${status}`), { statusCode: status });
@@ -52,8 +59,10 @@ before(async () => {
 beforeEach(() => {
   doc = null;
   version = 0;
+  swapCalls = 0;
   answers = {};
   payloads = [];
+  sendHook = null;
   meanwhile = null;
 });
 
@@ -83,10 +92,18 @@ describe('who can sign up', () => {
     assert.deepEqual(endpoints(), [sub(1).endpoint, sub(2).endpoint, sub(3).endpoint]);
   });
 
-  it('refuses sign-ups once the list is full', async () => {
+  it('refuses sign-ups once the list is full without writing', async () => {
     doc = { value: Array.from({ length: push.MAX_SUBSCRIBERS }, (_, i) => sub(i)), etag: '0' };
     assert.equal(await push.addSubscriber(sub(-1)), false);
+    assert.equal(swapCalls, 0);
     assert.equal((doc.value as unknown[]).length, push.MAX_SUBSCRIBERS);
+  });
+
+  it('skips writing when removing a browser that is not on the list', async () => {
+    doc = { value: [sub(1)], etag: '0' };
+    await push.removeSubscriber(sub(999).endpoint);
+    assert.equal(swapCalls, 0);
+    assert.deepEqual(endpoints(), [sub(1).endpoint]);
   });
 });
 
@@ -113,11 +130,13 @@ describe('a test the reader asks for', () => {
     assert.deepEqual(doc!.value, []);
   });
 
-  it('keeps the browser and reports a failure that might pass', async () => {
+  it('keeps the browser and reports a failure that might pass, including 400 and 403', async () => {
     await push.addSubscriber(sub(1));
-    answers[sub(1).endpoint] = 503;
-    await assert.rejects(push.sendTest(sub(1), message), /HTTP 503/);
-    assert.deepEqual(doc!.value, [sub(1)]);
+    for (const status of [503, 403, 400]) {
+      answers[sub(1).endpoint] = status;
+      await assert.rejects(push.sendTest(sub(1), message), new RegExp(`HTTP ${status}`));
+      assert.deepEqual(doc!.value, [sub(1)]);
+    }
   });
 });
 
@@ -145,5 +164,32 @@ describe('sending an alert', () => {
     doc = { value: [sub(1)], etag: '0' };
     await push.sendToSubscribers({ ...message, body: 'word '.repeat(500) });
     assert.ok(JSON.parse(payloads[0]).body.length <= 600);
+  });
+
+  it('does not prune subscribers on 403 or 400 errors so a VAPID issue cannot wipe the list', async () => {
+    doc = { value: [sub(1), sub(2)], etag: '0' };
+    answers = { [sub(1).endpoint]: 403, [sub(2).endpoint]: 400 };
+    await assert.rejects(push.sendToSubscribers(message), /all 2 browser deliveries failed/);
+    assert.deepEqual(endpoints(), [sub(1).endpoint, sub(2).endpoint]);
+    assert.equal(swapCalls, 0);
+  });
+
+  it('stops starting new deliveries once the deadline has passed', async () => {
+    doc = { value: [sub(1), sub(2), sub(3)], etag: '0' };
+    await assert.rejects(push.sendToSubscribers(message, Date.now() - 1), /all 3 browser deliveries failed/);
+    assert.equal(payloads.length, 0);
+  });
+
+  it('returns those reached before the deadline expires mid-send without stalling', async () => {
+    const subs = Array.from({ length: 60 }, (_, i) => sub(i));
+    doc = { value: subs, etag: '0' };
+    let sentCount = 0;
+    const deadline = Date.now() + 30;
+    sendHook = async () => {
+      sentCount++;
+      if (sentCount >= 5) await new Promise((r) => setTimeout(r, 40));
+    };
+    const reached = await push.sendToSubscribers(message, deadline);
+    assert.ok(reached > 0 && reached < subs.length, `expected partial delivery before deadline, got ${reached}`);
   });
 });

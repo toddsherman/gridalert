@@ -1,10 +1,60 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
-import { applyChecks, areaCounties, causeLine, causesHere, causeStatus, needsCheck, operatorsToRead, statementsDue, stormCheckFailed, syncBlackouts, takeNotices, trimBlackouts, withCause, withNews, withRead, withStatements } from './blackouts.ts';
+import { beforeEach, describe, it, mock } from 'node:test';
+import { evaluate } from './alerts/engine.ts';
 import { formatEvent } from './alerts/notify.ts';
 import type { World } from './causes/feeds.ts';
 import { sources } from './registry.ts';
-import { DEFAULT_SETTINGS, EMPTY_ENGINE, type AlertEvent, type Blackout, type EngineState, type OpenAlert, type Snapshot } from './types.ts';
+import { DEFAULT_SETTINGS, EMPTY_ENGINE, type AlertEvent, type Blackout, type EngineState, type OpenAlert, type Snapshot, type Statement } from './types.ts';
+
+class PreconditionFailed extends Error {}
+
+let blackoutsDoc: { value: Blackout[]; etag: string } | null = null;
+let blackoutsVersion = 0;
+let writeDocCalls = 0;
+let swapDocCalls = 0;
+let onNextRead: (() => void) | null = null;
+let readArticlesCalls = 0;
+let extractStatementsCalls = 0;
+let extractedStatements: Statement[] = [];
+
+const mockModule = (specifier: string, exports: Record<string, unknown>) =>
+  mock.module(specifier, { exports } as Parameters<typeof mock.module>[1]);
+
+mockModule('@vercel/blob', { BlobPreconditionFailedError: PreconditionFailed, get: () => null, put: () => null });
+mockModule('./store.ts', {
+  PATHS: { blackouts: 'blackouts', news: 'news' },
+  readDoc: async () => {
+    const seen = blackoutsDoc ? structuredClone(blackoutsDoc) : null;
+    const hook = onNextRead;
+    onNextRead = null;
+    hook?.();
+    return seen;
+  },
+  writeDoc: async (_path: string, value: Blackout[]) => {
+    writeDocCalls++;
+    blackoutsDoc = { value: structuredClone(value), etag: String(++blackoutsVersion) };
+  },
+  swapDoc: async (_path: string, value: Blackout[], etag: string | null) => {
+    swapDocCalls++;
+    if ((blackoutsDoc?.etag ?? null) !== etag) throw new PreconditionFailed();
+    blackoutsDoc = { value: structuredClone(value), etag: String(++blackoutsVersion) };
+    return blackoutsDoc.etag;
+  },
+});
+mockModule('./causes/statements.ts', {
+  MAX_ARTICLES: 8,
+  statementClient: () => ({}),
+  readArticles: async (stories: Array<{ url: string; source: string }>) => {
+    readArticlesCalls++;
+    return stories.map((s) => ({ url: s.url, source: s.source, text: 'Article body text' }));
+  },
+  extractStatements: async () => {
+    extractStatementsCalls++;
+    return { statements: extractedStatements, rejected: 0, refused: false, inputTokens: 0, outputTokens: 0 };
+  },
+});
+
+const { applyChecks, areaCounties, causeLine, causesHere, causeStatus, needsCheck, operatorsToRead, refreshStatements, statementsDue, stormCheckFailed, syncBlackouts, takeNotices, trimBlackouts, withCause, withNews, withRead, withStatements } = await import('./blackouts.ts');
 
 const HOUR = 3_600_000;
 const OPENED = '2026-11-01T18:10:00.000Z';
@@ -125,6 +175,19 @@ describe('withNews', () => {
   it('counts copies of a wire story once', () => {
     const copies = [story('Thousands lose power in Houston', 30, { source: 'a.com', url: 'a' }), story('Thousands Lose Power in Houston', 40, { source: 'b.com', url: 'b' })];
     assert.equal(withNews(big(), log(...copies), NOW).timeline!.length, 1);
+  });
+
+  it('deduplicates an updated headline on the same URL so URLs stay unique', () => {
+    const url = 'https://khou.com/story/1';
+    const first = withNews(big(), log(story('Thousands lose power in Houston', 30, { url })), NOW);
+    const updated = withNews(first, log(story('Power outage in Houston grows to 60,000', 45, { url })), NOW);
+    assert.equal(updated.timeline!.length, 1);
+    assert.equal(updated.timeline![0].url, url);
+    assert.equal(updated.timeline![0].title, 'Power outage in Houston grows to 60,000');
+
+    const sameBatch = withNews(big(), log(story('First Houston outage headline', 30, { url }), story('Updated Houston outage headline', 35, { url })), NOW);
+    assert.equal(sameBatch.timeline!.length, 1);
+    assert.equal(sameBatch.timeline![0].url, url);
   });
 
   it('keeps what it already has', () => {
@@ -712,6 +775,126 @@ describe('a new blackout inside an old one', () => {
     const [b] = syncBlackouts([explained], surged(60_000), snapshot(), 2.5, at);
     const again = { ...b, cause: 'explained' as const };
     assert.equal(syncBlackouts([again], surged(60_000), snapshot(), 2.5, at)[0].cause, 'explained');
+  });
+
+  it('resets jumpCustomers on reopen and ignores the old storm jump in the trail on later polls', () => {
+    const t0 = Date.parse(STARTED);
+    const oldStorm = open({ cause: 'explained', jumpCustomers: 120_000, peakCustomers: 120_000, people: 300_000, evidence: [{ id: 'w', kind: 'weather', strong: true, label: 'old storm', source: 'NWS', at: STARTED }] });
+    // Old storm jumped 120k customers at t0+5m, later dropped to 10k, then surged by 55k customers (137,500 people) at t0+2h.
+    const t = [t0, t0 + 5 * 60_000, t0 + 115 * 60_000, t0 + 120 * 60_000];
+    const people = [0, 300_000, 25_000, 162_500];
+    const eng1 = { ...engine(alert({ openedAt: OPENED, people: 162_500, peakPeople: 300_000 })), trail: { t, people: { [`metro:${HOUSTON}`]: people } } };
+    const [reopened] = syncBlackouts([oldStorm], eng1, snapshot(65_000), 2.5, new Date(t[3]).toISOString());
+    assert.equal(reopened.cause, 'checking');
+    assert.equal(reopened.checkFrom, new Date(t[3]).toISOString());
+    assert.equal(reopened.jumpCustomers, 55_000);
+
+    // On the next poll the old 120k storm jump is still in the trail, but must not bleed back into jumpCustomers.
+    const t2 = [...t, t0 + 125 * 60_000];
+    const people2 = [...people, 162_500];
+    const eng2 = { ...engine(alert({ openedAt: OPENED, people: 162_500, peakPeople: 300_000 })), trail: { t: t2, people: { [`metro:${HOUSTON}`]: people2 } } };
+    const [nextPoll] = syncBlackouts([reopened], eng2, snapshot(65_000), 2.5, new Date(t2[4]).toISOString());
+    assert.equal(nextPoll.jumpCustomers, 55_000);
+  });
+
+  it('gives reopened episode notices distinct event IDs using checkFrom', () => {
+    const checkFrom = new Date(Date.parse(STARTED) + 4 * HOUR).toISOString();
+    const reopenedUnknown = open({ cause: 'unknown', checkFrom, peakCustomers: 60_000, jumpCustomers: 60_000, people: 150_000, checked: ['storm warnings'], reading: undefined });
+    const firstNotice = takeNotices([reopenedUnknown], DEFAULT_SETTINGS, at);
+    assert.equal(firstNotice.events[0].kind, 'unexplained');
+    assert.equal(firstNotice.events[0].id, `${reopenedUnknown.id}:${checkFrom}:unexplained`);
+
+    const storm = { id: 'w2', kind: 'weather' as const, strong: true, label: 'Tornado Warning', source: 'NWS', at };
+    const stoodDown = takeNotices([{ ...firstNotice.list[0], cause: 'explained', evidence: [storm] }], DEFAULT_SETTINGS, at);
+    assert.equal(stoodDown.events[0].kind, 'explained');
+    assert.equal(stoodDown.events[0].id, `${reopenedUnknown.id}:${checkFrom}:explained`);
+  });
+});
+
+describe('blind-close propagation from engine through blackouts', () => {
+  it('sends Closed with no reading when an open alert vanishes for 12 hours', () => {
+    const start = new Date(Date.parse(STARTED));
+    const later = (hours: number) => new Date(start.getTime() + hours * HOUR);
+    const cand = { key: `metro:${HOUSTON}`, scope: 'metro' as const, label: 'Houston, TX', people: 150_000, customers: 60_000, detail: '', link: `/metros/${HOUSTON}`, states: ['TX'], complete: true };
+    const opened = evaluate(EMPTY_ENGINE, [cand], DEFAULT_SETTINGS, start);
+    let list = syncBlackouts([], opened.state, snapshot(60_000), 2.5, start.toISOString());
+    list = [{ ...list[0], cause: 'unknown', checked: ['storm warnings'], jumpCustomers: 60_000, unexplainedNoticeAt: start.toISOString() }];
+
+    const missing = evaluate(opened.state, [], DEFAULT_SETTINGS, later(1));
+    list = syncBlackouts(list, missing.state, snapshot(0), 2.5, later(1).toISOString());
+    assert.equal(list[0].blindSince, start.toISOString());
+
+    const closed = evaluate(missing.state, [], DEFAULT_SETTINGS, later(13));
+    assert.equal(closed.state.open[`metro:${HOUSTON}`], undefined);
+    list = syncBlackouts(list, closed.state, snapshot(0), 2.5, later(13).toISOString());
+    assert.equal(list[0].resolvedAt, later(13).toISOString());
+    assert.equal(list[0].blindSince, start.toISOString());
+
+    const { events } = takeNotices(list, DEFAULT_SETTINGS, later(13).toISOString());
+    assert.equal(events[0].kind, 'resolved');
+    assert.equal(events[0].blind, true);
+    assert.match(formatEvent(events[0]).title, /^Closed with no reading:/);
+  });
+});
+
+describe('refreshStatements concurrency safety', () => {
+  const story = (url: string) => ({ at: STARTED, source: 'khou.com', title: url, url });
+  const alerted = (over: Partial<Blackout> = {}) => open({ unexplainedNoticeAt: OPENED, timeline: [story('https://khou.com/1')], ...over });
+  const now = new Date(Date.parse(STARTED) + HOUR);
+
+  beforeEach(() => {
+    blackoutsDoc = null;
+    blackoutsVersion = 0;
+    writeDocCalls = 0;
+    swapDocCalls = 0;
+    onNextRead = null;
+    readArticlesCalls = 0;
+    extractStatementsCalls = 0;
+    extractedStatements = [];
+  });
+
+  it('aborts cleanly without calling Claude or overwriting if another poll updates blackouts.json first', async () => {
+    const origKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'test-key';
+    try {
+      const initial = alerted();
+      blackoutsDoc = { value: [initial], etag: '1' };
+      const concurrentUpdate = { ...initial, peakCustomers: 99_999 };
+      onNextRead = () => {
+        blackoutsDoc = { value: [concurrentUpdate], etag: '2' };
+      };
+      await refreshStatements(now);
+      assert.equal(swapDocCalls, 1);
+      assert.equal(writeDocCalls, 0);
+      assert.equal(readArticlesCalls, 0);
+      assert.equal(extractStatementsCalls, 0);
+      assert.equal(blackoutsDoc!.value[0].peakCustomers, 99_999);
+      assert.equal(blackoutsDoc!.value[0].statementReads, undefined);
+    } finally {
+      if (origKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = origKey;
+    }
+  });
+
+  it('uses swapDoc with stored etag and trims blackouts when marking reads and saving statements', async () => {
+    const origKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'test-key';
+    try {
+      const smallOld = Array.from({ length: 1_510 }, (_, i) => open({ id: `old:${i}`, peakCustomers: 5_000, resolvedAt: STARTED }));
+      blackoutsDoc = { value: [alerted(), ...smallOld], etag: '1' };
+      extractedStatements = [{ at: STARTED, source: 'khou.com', url: 'https://khou.com/1', speaker: 'CenterPoint', speakerType: 'utility', cause: 'equipment', claim: 'Substation fault', quote: 'Substation fault' }];
+      await refreshStatements(now);
+      assert.equal(writeDocCalls, 0);
+      assert.equal(swapDocCalls, 2);
+      assert.equal(readArticlesCalls, 1);
+      assert.equal(extractStatementsCalls, 1);
+      assert.equal(blackoutsDoc!.value.length, 1_501);
+      assert.equal(blackoutsDoc!.value[0].statementReads, 1);
+      assert.equal(blackoutsDoc!.value[0].statements?.length, 1);
+    } finally {
+      if (origKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = origKey;
+    }
   });
 });
 

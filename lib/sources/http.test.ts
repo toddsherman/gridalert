@@ -71,7 +71,7 @@ describe('safeUrl', () => {
   });
 
   it('refuses anything else, however it is written', () => {
-    for (const url of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x', 'http://localhost/', 'http://127.0.0.1/', 'http://0x7f.1/', 'http://2130706433/', 'http://169.254.169.254/latest', 'http://[::1]/', 'http://metadata.google.internal/', 'http://router.local/', 'http://intranet/', 'https://user:pw@example.com/', 'not a url', '']) assert.equal(safeUrl(url), null, url);
+    for (const url of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x', 'http://localhost/', 'http://localhost./', 'http://127.0.0.1/', 'http://0x7f.1/', 'http://2130706433/', 'http://169.254.169.254/latest', 'http://169.254.169.254./', 'http://[::1]/', 'http://metadata.google.internal/', 'http://metadata.google.internal./', 'http://router.local/', 'http://router.local./', 'http://intranet/', 'http://intranet./', 'https://user:pw@example.com/', 'not a url', '']) assert.equal(safeUrl(url), null, url);
   });
 });
 

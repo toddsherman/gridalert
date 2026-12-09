@@ -89,6 +89,7 @@ export function feedNotes(snapshot: Pick<Snapshot, 'utilities'>, now: number): s
     const large = customersFor(u) >= LARGE_FEED;
     const stopped = u.frozenSince ?? (u.health === 'down' ? u.lastOkAt : undefined);
     if (large && stopped && now - Date.parse(stopped) >= FEED_OUT_MS) return [`${size} has been out since ${eastern(stopped)} ET.`];
+    if (large && u.health === 'down' && !u.lastOkAt && !u.frozenSince) return [`${size} hasn't been readable yet.`];
     if ((u.odinAhead ?? 0) >= ODIN_AHEAD_POLLS) return [`${size} reads 0 while ODIN shows outages there.`];
     if (zeroTooLong(u, now)) return [`${size} has read exactly 0 since ${eastern(u.zeroSince!)} ET.`];
     return [];

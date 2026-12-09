@@ -23,7 +23,7 @@ export default async function MapPage() {
   }
 
   const affected = snapshot.metros.filter((m) => m.customersOut > 0);
-  const monitoredPct = Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100);
+  const monitoredPct = snapshot.customersTotal ? Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100) : 0;
   const t = history?.t ?? [];
   const totalPeople = (history?.total ?? []).map((c) => c * settings.peoplePerCustomer);
 

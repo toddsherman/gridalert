@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
-import { levelOf, operatorsFor, parseCaiso, parseIsoNe, parseMiso, parseNyiso, parsePjm, parseSpp } from './operators.ts';
+import { afterEach, describe, it } from 'node:test';
+import { levelOf, operatorsFor, parseCaiso, parseIsoNe, parseMiso, parseNyiso, parsePjm, parseSpp, readNotices } from './operators.ts';
 
 const NOW = Date.UTC(2026, 10, 1, 18);
 
@@ -62,6 +62,13 @@ describe('parseMiso', () => {
     const [n] = parseMiso([notification('Max Gen Event - Step 2', 'No times here.')]);
     assert.equal(new Date(n.start).toISOString(), '2025-06-23T14:15:00.000Z');
     assert.deepEqual(n.states, []);
+  });
+
+  it('skips a notice whose dates cannot be parsed instead of producing NaN timestamps', () => {
+    assert.deepEqual(parseMiso([{ notifications: [{ subject: 'Load Shed Declaration', body: 'No times here.', publishDateUnformatted: 'not-a-date' }] }]), []);
+    assert.deepEqual(parseMiso([{ notifications: [{ subject: 'Load Shed Declaration', body: 'No times here.' }] }]), []);
+    const [withFallback] = parseMiso([notification('Max Gen Event - Step 2', 'Start: 99/99/2025 99:99 EST')]);
+    assert.equal(new Date(withFallback.start).toISOString(), '2025-06-23T14:15:00.000Z');
   });
 });
 
@@ -152,6 +159,19 @@ describe('parseNyiso', () => {
     assert.equal(winter.level, 'cut');
     assert.equal(new Date(winter.start).toISOString(), '2025-12-01T17:00:00.000Z');
   });
+
+  it('places times on DST spring-forward and fall-back mornings accurately', () => {
+    const csv = [
+      'Timestamp,Message',
+      '03/08/2026 03:30:00,Load shed ordered',
+      '11/01/2026 02:30:00,Load shed ordered',
+      '11/01/2026 05:00:00,Load shed ordered',
+    ].join('\n');
+    const [spring, fallEarly, fallMorning] = parseNyiso(csv);
+    assert.equal(new Date(spring.start).toISOString(), '2026-03-08T07:30:00.000Z');
+    assert.equal(new Date(fallEarly.start).toISOString(), '2026-11-01T07:30:00.000Z');
+    assert.equal(new Date(fallMorning.start).toISOString(), '2026-11-01T10:00:00.000Z');
+  });
 });
 
 describe('parseCaiso', () => {
@@ -167,8 +187,37 @@ describe('parseCaiso', () => {
     assert.equal(new Date(n.end).toISOString(), '2025-07-02T04:00:00.000Z');
   });
 
+  it('prefers an order to cut power over a general emergency across event fields', () => {
+    const [n] = parseCaiso({ CurrentEvents: [{ Name: 'EEA 3', Description: 'Rotating outages ordered across California', StartDate: '2026-03-08T03:30:00', EndDate: '2026-11-01T04:00:00' }] }, NOW);
+    assert.equal(n.level, 'cut');
+    assert.equal(n.title, 'Rotating outages ordered across California');
+    assert.equal(new Date(n.start).toISOString(), '2026-03-08T10:30:00.000Z');
+    assert.equal(new Date(n.end).toISOString(), '2026-11-01T12:00:00.000Z');
+  });
+
   it('skips a Flex Alert', () => {
     assert.deepEqual(parseCaiso({ CurrentEvents: [{ Name: 'Flex Alert' }] }, NOW), []);
+  });
+});
+
+describe('readNotices for ISO New England', () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it('asks for the Eastern year on New Year Eve night instead of UTC next year', async () => {
+    const asked: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      asked.push(String(url));
+      return new Response('<table class="PowerSystemConditions-Table"></table>');
+    }) as unknown as typeof fetch;
+    // 2027-01-01T02:00Z is 9 PM EST on Dec 31, 2026.
+    await readNotices('ISNE', new Date(Date.UTC(2027, 0, 1, 2)));
+    assert.match(asked[0], /\?year=2026$/);
+    // 2027-01-01T05:00Z is midnight EST on Jan 1, 2027.
+    await readNotices('ISNE', new Date(Date.UTC(2027, 0, 1, 5)));
+    assert.match(asked[1], /\?year=2027$/);
   });
 });
 

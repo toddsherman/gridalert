@@ -1,4 +1,4 @@
-import type { CauseStatus, SourceHealth } from '@/lib/types';
+import type { SourceHealth } from '@/lib/types';
 
 const HEALTH: Record<SourceHealth, { label: string; dot: string }> = {
   ok: { label: 'Live', dot: 'bg-good' },
@@ -13,22 +13,6 @@ export function HealthBadge({ health }: { health: SourceHealth }) {
     <span className="inline-flex items-center gap-1.5 text-xs text-ink-2">
       <span className={`inline-block h-2 w-2 rounded-full ${h.dot}`} aria-hidden />
       {h.label}
-    </span>
-  );
-}
-
-const CAUSE: Record<CauseStatus, { label: string; dot: string }> = {
-  checking: { label: 'Checking', dot: 'bg-warn' },
-  unknown: { label: 'Cause unknown', dot: 'bg-critical' },
-  explained: { label: 'Explained', dot: 'bg-muted' },
-};
-
-export function CauseBadge({ status }: { status: CauseStatus }) {
-  const c = CAUSE[status];
-  return (
-    <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-sm font-medium">
-      <span className={`inline-block h-2 w-2 rounded-full ${c.dot}`} aria-hidden />
-      {c.label}
     </span>
   );
 }

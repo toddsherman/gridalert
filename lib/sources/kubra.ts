@@ -156,7 +156,7 @@ export function quadkey(lon: number, lat: number, zoom: number): string {
 }
 
 /** Kubra stores positions as encoded polylines; a marker is a single point. */
-export function decodePoint(encoded: string): [number, number] {
+export function decodePoint(encoded: string): [number, number] | null {
   const values: number[] = [];
   let shift = 0;
   let result = 0;
@@ -170,7 +170,7 @@ export function decodePoint(encoded: string): [number, number] {
       result = 0;
     }
   }
-  return [values[1], values[0]];
+  return values.length === 2 ? [values[1], values[0]] : null;
 }
 
 /**
@@ -182,13 +182,18 @@ export function readTile(fileData: any[], zoom: number, totals: Map<string, numb
   for (const item of fileData) {
     const desc = item?.desc;
     if (desc?.cluster) {
-      const point = item?.geom?.p?.[0];
-      if (point && zoom < MAX_TILE_ZOOM) children.push(quadkey(...decodePoint(point), Math.min(zoom + 2, MAX_TILE_ZOOM)));
+      const point = typeof item?.geom?.p?.[0] === 'string' ? decodePoint(item.geom.p[0]) : null;
+      if (point && Number.isFinite(point[0]) && Number.isFinite(point[1]) && zoom < MAX_TILE_ZOOM) {
+        children.push(quadkey(point[0], point[1], Math.min(zoom + 2, MAX_TILE_ZOOM)));
+      }
       continue;
     }
-    const id = String(desc?.inc_id ?? item?.id);
-    if (seen.has(id)) continue;
-    seen.add(id);
+    const rawId = desc?.inc_id ?? item?.id;
+    if (rawId != null && rawId !== '') {
+      const id = String(rawId);
+      if (seen.has(id)) continue;
+      seen.add(id);
+    }
     // Labels come by language, and some incidents carry only the utility's own code, like {"orig":"-NDA-"}.
     const stated = desc?.cause && typeof desc.cause === 'object' ? (desc.cause['EN-US'] ?? desc.cause.orig) : desc?.cause;
     const cause = typeof stated === 'string' ? stated.trim() : '';

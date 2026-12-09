@@ -96,6 +96,7 @@ async function fetchPage(url: string): Promise<Response | null> {
     const res = await fetch(next, { headers: { 'user-agent': 'GridAlert/1.0 (public outage monitor)' }, redirect: 'manual', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     const location = res.headers.get('location');
     if (res.status < 300 || res.status >= 400 || !location) return res;
+    await res.body?.cancel().catch(() => {});
     next = safeUrl(new URL(location, next).href);
   }
   return null;
@@ -106,7 +107,12 @@ export async function readArticles(entries: Array<Pick<TimelineEntry, 'url' | 's
   const read = await pool(entries.slice(0, MAX_ARTICLES), FETCH_CONCURRENCY, async ({ url, source }): Promise<Article | null> => {
     try {
       const res = await fetchPage(url);
-      const text = res?.ok ? articleText(new TextDecoder().decode(await readBody(res, MAX_PAGE_BYTES))) : '';
+      if (!res) return null;
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const text = articleText(new TextDecoder().decode(await readBody(res, MAX_PAGE_BYTES)));
       return text ? { url, source, text } : null;
     } catch {
       return null;
@@ -119,7 +125,13 @@ const normalized = (text: string) => text.replace(/[‘’]/g, "'").replace(/[�
 
 /** Whether the article mentions the speaker. A reporter is the article's own voice, so has no name to find. */
 function speakerFound(s: { speaker: string; speakerType: string }, text: string): boolean {
-  return s.speakerType === 'reporter' || normalized(s.speaker).split(' ').some((word) => word.length >= 4 && text.includes(word));
+  if (s.speakerType === 'reporter') return true;
+  return s.speaker.trim().split(/\s+/).some((raw) => {
+    const word = normalized(raw);
+    if (word.length >= 4 && text.includes(word)) return true;
+    const token = raw.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '');
+    return token.length >= 2 && token.length <= 3 && /[A-Z]{2,}/.test(token) && new RegExp(`\\b${token.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(text);
+  });
 }
 
 /** Keep only what can be checked against the article. Nothing the model says is taken on trust. */

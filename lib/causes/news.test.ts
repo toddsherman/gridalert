@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import zlib from 'node:zlib';
-import { advanceNews, gkgUrl, isAbout, type NewsArea, type NewsItem, parseGkg, parseOfficial, soundsDeliberate, unzipSingle } from './news.ts';
+import { advanceNews, decodeEntities, distanceKm, gkgUrl, isAbout, type NewsArea, type NewsItem, OFFICIAL_FEEDS, parseGkg, parseOfficial, readOfficialFeed, soundsDeliberate, unzipSingle } from './news.ts';
 
 function gkgRow(over: { themes?: string; locations?: string; title?: string; date?: string; url?: string } = {}) {
   const c = new Array(27).fill('');
@@ -103,6 +103,38 @@ describe('parseOfficial', () => {
     const [n] = parseOfficial(atom, 'FBI');
     assert.equal(n.title, 'Engineer Sentenced for Bombings of PG&E Transformers');
     assert.equal(n.url, 'https://www.fbi.gov/x');
+  });
+
+  it('reads item and entry tags carrying attributes', () => {
+    const rssAttr = '<rss><channel><item rdf:about="https://www.cisa.gov/x"><title>CISA Statement on Electric Sector Incident</title><link>https://www.cisa.gov/x</link><pubDate>Mon, 26 Oct 26 12:00:00 +0000</pubDate></item></channel></rss>';
+    const atomAttr = '<feed><entry xml:lang="en"><title>FBI Alert on Power Grid Substation</title><link href="https://www.fbi.gov/y"/><published>2025-12-17T12:00:00Z</published></entry></feed>';
+    assert.equal(parseOfficial(rssAttr, 'CISA').length, 1);
+    assert.equal(parseOfficial(atomAttr, 'FBI').length, 1);
+  });
+});
+
+describe('readOfficialFeed', () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it('accepts feeds whose item or entry tags carry attributes', async () => {
+    const xml = '<feed xmlns="http://www.w3.org/2005/Atom"><entry xml:lang="en"><title>CISA Alert on Power Grid</title><link href="https://www.cisa.gov/a"/><published>2026-11-01T12:00:00Z</published></entry></feed>';
+    globalThis.fetch = (async () => new Response(xml)) as unknown as typeof fetch;
+    assert.equal((await readOfficialFeed(OFFICIAL_FEEDS[0])).length, 1);
+  });
+});
+
+describe('decodeEntities and distanceKm', () => {
+  it('decodes named entities case-insensitively and handles typographic entities', () => {
+    assert.equal(decodeEntities('&ldquo;Power&rdquo; &mdash; &lsquo;out&rsquo; &ndash; &AMP; more&hellip; &NBSP; &toString;'), '“Power” — ‘out’ – & more…   &toString;');
+  });
+
+  it('returns a finite distance even for antipodal points', () => {
+    const d = distanceKm([-95.4, 29.9], [84.6, -29.9]);
+    assert.ok(Number.isFinite(d) && d > 20_000);
+    assert.ok(Number.isFinite(distanceKm([0, 0], [180, 0])));
   });
 });
 
@@ -223,6 +255,12 @@ describe('bad data in the news', () => {
   it('skips a row it cannot read and keeps the rest', () => {
     const items = parseGkg([gkgRow({ locations: '3#Broken' }), gkgRow()].join('\n'));
     assert.equal(items.length, 1);
+  });
+
+  it('drops a row with an unparseable or missing date', () => {
+    assert.deepEqual(parseGkg(gkgRow({ date: 'notadate' })), []);
+    assert.deepEqual(parseGkg(gkgRow({ date: '' })), []);
+    assert.deepEqual(parseGkg(gkgRow({ date: '202505' })), []);
   });
 
   it('drops a story whose link is not a public web address', () => {

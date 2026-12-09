@@ -16,18 +16,23 @@ class PreconditionFailed extends Error {}
 const blobs = new Map<string, { value: string; etag: number }>();
 let version = 0;
 const FLOOR = { fips: HARRIS, name: 'Harris' };
-let outages: Record<string, { name: string; county: { fips: string; name: string }; customers: number }>;
+let outages: Record<string, { name: string; county: { fips: string; name: string }; customers: number; coverage?: number }>;
 let world: World;
 let sent: Array<{ title: string; priority?: string; body: string; actions?: string }>;
 /** What went to browser subscribers, the public. */
 let pushed: string[];
+let pushDeadlines: Array<number | undefined>;
 let pushDown = false;
 let webhookDown = false;
+let emailDown = false;
 let heartbeatDown = false;
 let collectFails = false;
 let checkIns: Array<Record<string, string>>;
 let stuckFeeds: Array<{ id: string; name: string; method: string; since: string }>;
+let utilities: Array<{ id: string; name: string; method: string; health: 'ok' | 'stale' | 'frozen' | 'down'; customersOut: number; lastOkAt?: string; frozenSince?: string }>;
 let odinDown: boolean;
+let onWebhook: (() => void) | null;
+let onSwapEngine: ((value: unknown) => void) | null;
 
 const quiet = (): World => ({ weather: [], reports: [], fires: [], quakes: [], kp: [], gusts: [] });
 
@@ -46,23 +51,24 @@ const store = {
     blobs.set(path, { value: JSON.stringify(value), etag: ++version });
   },
   swapDoc: async (path: string, value: unknown, etag: string | null) => {
+    if (path === 'engine') onSwapEngine?.(value);
     const hit = blobs.get(path);
     if (hit ? String(hit.etag) !== etag : etag !== null) throw new PreconditionFailed();
     blobs.set(path, { value: JSON.stringify(value), etag: ++version });
     return String(version);
   },
-  PATHS: { latest: 'latest', engine: 'engine', history: 'history', alerts: 'alerts', blackouts: 'blackouts', simultaneous: 'simultaneous', news: 'news', health: 'health', settings: 'settings', push: 'push', sample: (at: Date) => `archive/${at.toISOString()}` },
+  PATHS: { latest: 'latest', engine: 'engine', history: 'history', alerts: 'alerts', blackouts: 'blackouts', simultaneous: 'simultaneous', news: 'news', health: 'health', settings: 'settings', push: 'push', reports: 'reports', sample: (at: Date) => `archive/${at.toISOString()}` },
 };
 
 function collect(_prev: unknown, settings: typeof DEFAULT_SETTINGS, now: Date) {
   if (collectFails) throw new Error('feeds unreachable');
   const metros = Object.entries(outages).map(([cbsa, o]) => ({
     cbsa, name: o.name, states: ['TX'], population: 7_000_000, customersOut: o.customers, estimatedPeople: Math.round(o.customers * settings.peoplePerCustomer),
-    utilities: [{ id: `not-a-feed-${cbsa}`, name: `${o.name.split(',')[0]} Utility`, customersOut: o.customers }], counties: [{ ...o.county, customersOut: o.customers }], coverage: 1, gaps: [],
+    utilities: [{ id: `not-a-feed-${cbsa}`, name: `${o.name.split(',')[0]} Utility`, customersOut: o.customers }], counties: [{ ...o.county, customersOut: o.customers }], coverage: o.coverage ?? 1, gaps: [],
   }));
   const total = metros.reduce((sum, m) => sum + m.customersOut, 0);
   return {
-    snapshot: { generatedAt: now.toISOString(), customersOut: total, estimatedPeople: total, customersTotal: 100, customersMonitored: 100, sourcesOk: 1, sourcesStale: 0, sourcesDown: 0, stuckFeeds, odinDown, metros, utilities: [], counties: {}, unmatchedAreas: [], durationMs: 1 },
+    snapshot: { generatedAt: now.toISOString(), customersOut: total, estimatedPeople: total, customersTotal: 100, customersMonitored: 100, sourcesOk: 1, sourcesStale: 0, sourcesDown: 0, stuckFeeds, odinDown, metros, utilities, counties: {}, unmatchedAreas: [], durationMs: 1 },
     candidates: metros.map((m) => ({ key: `metro:${m.cbsa}`, scope: 'metro', label: m.name, people: m.estimatedPeople, customers: m.customersOut, detail: '', link: `/metros/${m.cbsa}`, states: ['TX'], complete: true })),
     lastGood: {},
   };
@@ -72,31 +78,38 @@ const setOut = (customers: number) => {
   outages[CBSA].customers = customers;
 };
 
+const mockModule = (specifier: string, exports: Record<string, unknown>) =>
+  mock.module(specifier, { exports } as Parameters<typeof mock.module>[1]);
+
 let runOnce: (now: Date) => Promise<unknown>;
 
 before(async () => {
-  mock.module('@vercel/blob', { namedExports: { BlobPreconditionFailedError: PreconditionFailed, get: () => null, put: () => null } });
-  mock.module('./store.ts', { namedExports: store });
-  mock.module('./collector.ts', { namedExports: { collect } });
-  mock.module('./causes/feeds.ts', { namedExports: { gatherWorld: async () => world, within: <T>(work: Promise<T>) => work } });
-  mock.module('./alerts/push.ts', {
-    namedExports: {
-      sendToSubscribers: async (m: { title: string }) => {
-        if (pushDown) throw new Error('push service down');
-        pushed.push(m.title);
-        return 3;
-      },
+  mockModule('@vercel/blob', { BlobPreconditionFailedError: PreconditionFailed, get: () => null, put: () => null });
+  mockModule('./store.ts', store);
+  mockModule('./collector.ts', { collect });
+  mockModule('./causes/feeds.ts', { gatherWorld: async () => world, within: <T>(work: Promise<T>) => work });
+  mockModule('./alerts/push.ts', {
+    sendToSubscribers: async (m: { title: string }, deadline?: number) => {
+      pushDeadlines.push(deadline);
+      if (pushDown) throw new Error('push service down');
+      pushed.push(m.title);
+      return 3;
     },
   });
   ({ runOnce } = await import('./run.ts'));
   globalThis.fetch = (async (url: string, init: { body: string; headers: Record<string, string> }) => {
     // GDELT has nothing new unless a test put stories in the log itself.
     if (String(url).includes('gdeltproject')) return new Response('');
+    if (String(url).includes('api.resend.com')) {
+      if (emailDown) return new Response('down', { status: 503 });
+      return new Response('{}');
+    }
     if (String(url).endsWith('/gridalert-heartbeat')) {
       if (heartbeatDown) return new Response('down', { status: 503 });
       checkIns.push(init.headers);
       return new Response('{}');
     }
+    onWebhook?.();
     if (webhookDown) return new Response('down', { status: 503 });
     sent.push({ title: init.headers.title, priority: init.headers.priority, body: init.body, actions: init.headers.actions });
     return new Response('{}');
@@ -109,14 +122,19 @@ beforeEach(async () => {
   failWrites = new Set();
   sent = [];
   pushed = [];
+  pushDeadlines = [];
   pushDown = false;
   world = quiet();
   webhookDown = false;
+  emailDown = false;
   heartbeatDown = false;
   collectFails = false;
   checkIns = [];
   stuckFeeds = [];
+  utilities = [];
   odinDown = false;
+  onWebhook = null;
+  onSwapEngine = null;
   outages = {
     [CBSA]: { name: 'Houston, TX', county: FLOOR, customers: 0 },
     '33100': { name: 'Miami, FL', county: { fips: '12086', name: 'Miami-Dade' }, customers: 0 },
@@ -477,6 +495,11 @@ describe('getting alerts out', () => {
     assert.ok(titles().includes('Unexplained blackout'));
     assert.ok(titles().includes('GridAlert delivery degraded'));
     assert.equal(engineDoc().outbox.length, 0);
+    const log = await alertLog();
+    const droppedEntry = log.find((e: { key: string }) => e.key === 'system:dropped');
+    assert.ok(droppedEntry, 'dropped notice must appear in Alert History');
+    assert.ok(droppedEntry.sentAt, 'dropped notice outcome should be recorded once delivered');
+    assert.deepEqual(droppedEntry.channels, ['webhook']);
   });
 
   it('sends what is waiting before it reads the feeds, so a broken poll cannot hold it back', async () => {
@@ -865,5 +888,116 @@ describe('the monthly drill', () => {
     await poll(DECEMBER);
     assert.deepEqual((await store.readDoc(store.PATHS.blackouts))?.value ?? [], []);
     assert.deepEqual(engineDoc().engine.open, {});
+  });
+});
+
+describe('outbox durability, per-feed huge-feed alerts, partial errors, and push deadline', () => {
+  it('persists raised reported alerts into engine.json before delivery so a crash during sendOutbox cannot lose them', async () => {
+    outages[CBSA].coverage = 0;
+    const houston = { name: 'Houston', state: 'TX', lat: 29.76, lon: -95.37 };
+    await store.writeDoc(store.PATHS.news, {
+      through: T0,
+      items: [{ at: T0 - 10 * MINUTE, source: 'khou.com', url: 'https://khou.com/outage', title: 'Massive power outage leaves 50,000 without power in Houston', places: [houston] }],
+    });
+
+    let persistedBeforeSend = false;
+    onWebhook = () => {
+      const savedOutbox = engineDoc().outbox as Array<{ event: { kind: string } }>;
+      persistedBeforeSend = savedOutbox.some((item) => item.event.kind === 'reported');
+      throw new Error('simulated crash mid-delivery');
+    };
+    await poll(0);
+    assert.equal(persistedBeforeSend, true, 'reported alert must already be saved in engine.json before sendOutbox calls the webhook');
+    assert.equal(sent.length, 0);
+    assert.ok((await store.readDoc(store.PATHS.reports))?.value[CBSA]?.noticeAt);
+    assert.ok(engineDoc().outbox.some((item: { event: { kind: string } }) => item.event.kind === 'reported'));
+
+    // Next poll delivers the saved reported notice even though reports.json already recorded noticeAt.
+    onWebhook = null;
+    await poll(5);
+    assert.deepEqual(titles(), ['Reported blackout, not measured']);
+    assert.equal(engineDoc().outbox.length, 0);
+  });
+
+  it('skips sending raised alerts instead of duplicating if another poll updates engine.json first', async () => {
+    await store.writeDoc(store.PATHS.health, { probedAt: new Date(T0 - 4 * 60 * MINUTE).toISOString(), checks: {} });
+    onSwapEngine = (value) => {
+      const outbox = (value as { outbox?: Array<{ event: { key: string } }> }).outbox ?? [];
+      if (outbox.some((item) => item.event.key === 'system:probes')) {
+        // Simulate another run bumping engine.json's etag right before raised is swapped in.
+        blobs.set(store.PATHS.engine, { value: blobs.get(store.PATHS.engine)!.value, etag: ++version });
+      }
+    };
+    const res = (await poll(0)) as { skipped?: string };
+    assert.equal(res.skipped, 'another run updated state first');
+    assert.equal(sent.length, 0);
+  });
+
+  it('alerts for a second huge feed going down while a first is already down, and resolves only when all recover', async () => {
+    const downFeed = (id: string, name: string, sinceMinutesAgo: number) => ({
+      id,
+      name,
+      method: 'kubra',
+      health: 'down' as const,
+      customersOut: 0,
+      lastOkAt: new Date(T0 - sinceMinutesAgo * MINUTE).toISOString(),
+    });
+    utilities = [downFeed('dominion-seed', 'Dominion', 90)];
+    await poll(0);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].title, 'A very large feed degraded');
+    assert.match(sent[0].body, /Dominion/);
+
+    // Same feed stays down: no repeat.
+    await poll(5);
+    assert.equal(sent.length, 1);
+
+    // Second huge feed goes down while Dominion is still down: must send a new notice for Georgia Power.
+    utilities = [downFeed('dominion-seed', 'Dominion', 90), downFeed('georgia-seed', 'Georgia Power', 80)];
+    await poll(10);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].title, 'A very large feed degraded');
+    assert.match(sent[1].body, /Georgia Power/);
+    assert.doesNotMatch(sent[1].body, /Dominion/);
+
+    // Only Dominion recovers while Georgia Power is still down: no resolved notice yet.
+    utilities = [downFeed('georgia-seed', 'Georgia Power', 80)];
+    await poll(15);
+    assert.equal(sent.length, 2);
+
+    // All huge feeds recover: one resolved notice.
+    utilities = [];
+    await poll(20);
+    assert.equal(sent.length, 3);
+    assert.equal(sent[2].title, 'A very large feed recovered');
+    await poll(25);
+    assert.equal(sent.length, 3);
+  });
+
+  it('logs partial delivery errors when one channel succeeds and another fails', async () => {
+    const origKey = process.env.RESEND_API_KEY;
+    const origError = console.error;
+    const errors: string[] = [];
+    process.env.RESEND_API_KEY = 're_test';
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    try {
+      await store.writeDoc(store.PATHS.settings, { webhookUrl: 'https://ntfy.sh/test-topic', emailTo: 'owner@example.com' });
+      emailDown = true;
+      await unexplained();
+      assert.deepEqual(titles(), ['Unexplained blackout']);
+      assert.ok(errors.some((line) => line.includes('partial delivery failure:') && line.includes('email: email HTTP 503')), `expected partial delivery error log, got: ${errors.join(' | ')}`);
+    } finally {
+      console.error = origError;
+      if (origKey === undefined) delete process.env.RESEND_API_KEY;
+      else process.env.RESEND_API_KEY = origKey;
+    }
+  });
+
+  it('passes the delivery deadline to sendToSubscribers', async () => {
+    const beforeSend = Date.now();
+    await unexplained();
+    assert.equal(pushDeadlines.length, 1);
+    assert.equal(typeof pushDeadlines[0], 'number');
+    assert.ok(pushDeadlines[0]! >= beforeSend + 200_000 && pushDeadlines[0]! <= Date.now() + 250_000);
   });
 });

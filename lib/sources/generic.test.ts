@@ -76,3 +76,9 @@ it('reads causes row by row from a JSON feed, with the place of each', async () 
   stub({ rows: [{ c: 'Tree', a: 'Kern', n: 3 }, { c: 'Tree', a: 'Inyo', n: 4 }] });
   assert.deepEqual((await readJsonCauses({ url: 'https://x.test/', listPath: 'rows', outField: 'n', causeField: 'c', areaField: 'a', state: 'CA' })).map((r) => r.place?.name), ['Kern', 'Inyo']);
 });
+
+it('excludes configured areas from JSON causes, matching readJson', async () => {
+  stub({ rows: [{ c: 'Tree', a: 'Kern', n: 3 }, { c: 'Tree', a: 'Total', n: 3 }, { c: 'Wind', a: 'ALL', n: 5 }] });
+  const rows = await readJsonCauses({ url: 'https://x.test/', listPath: 'rows', outField: 'n', causeField: 'c', areaField: 'a', state: 'CA', excludeAreas: ['total', 'All'] });
+  assert.deepEqual(rows, [{ cause: 'Tree', customers: 3, place: { name: 'Kern', state: 'CA', kind: 'county' } }]);
+});

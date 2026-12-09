@@ -1,6 +1,7 @@
 'use server';
 
-import { revalidatePath, revalidateTag } from 'next/cache';
+import { revalidatePath, updateTag } from 'next/cache';
+import { z } from 'zod';
 import { deliver, siteUrl } from '@/lib/alerts/notify';
 import { isAdmin, signIn, signOut } from '@/lib/auth';
 import { readSettings } from '@/lib/run';
@@ -27,6 +28,7 @@ export async function logoutAction() {
 }
 
 const clamp = (v: FormDataEntryValue | null, min: number, max: number, fallback: number) => {
+  if (v == null || String(v).trim() === '') return fallback;
   const n = Number(v);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
 };
@@ -35,10 +37,23 @@ export async function saveSettingsAction(_: FormState, form: FormData): Promise<
   await requireAdmin();
   const webhookUrl = String(form.get('webhookUrl') ?? '').trim();
   if (webhookUrl && !(webhookUrl.startsWith('https://') && safeUrl(webhookUrl))) return { error: 'The webhook URL must be a public https:// address.' };
+  const rawEmail = form.get('emailTo');
+  const emailTo = rawEmail === null ? null : String(rawEmail).trim();
+  if (emailTo && !z.string().email().safeParse(emailTo).success) return { error: 'That email address does not look valid.' };
   const states = String(form.get('states') ?? '').toUpperCase().split(/[\s,]+/).filter((s) => /^[A-Z]{2}$/.test(s));
 
-  // Strict, because saving over settings that failed to load would wipe them.
-  const current = await readSettings();
+  let current: Settings;
+  try {
+    // Strict, because saving over settings that failed to load would wipe them.
+    current = await readSettings();
+  } catch (err) {
+    console.error('read settings failed:', err);
+    return { error: 'Could not save settings. Try again in a minute.' };
+  }
+
+  const simultaneousAreas = Math.round(clamp(form.get('simultaneousAreas'), 0, 20, current.simultaneousAreas));
+  if (simultaneousAreas === 1) return { error: 'Simultaneous areas must be 0 (off) or at least 2.' };
+
   const next: Settings = {
     ...current,
     thresholdPeople: clamp(form.get('thresholdPeople'), 500, 10_000_000, DEFAULT_SETTINGS.thresholdPeople),
@@ -47,16 +62,21 @@ export async function saveSettingsAction(_: FormState, form: FormData): Promise<
     clearPolls: Math.round(clamp(form.get('clearPolls'), 1, 48, DEFAULT_SETTINGS.clearPolls)),
     escalateFactor: clamp(form.get('escalateFactor'), 1.25, 10, DEFAULT_SETTINGS.escalateFactor),
     // A blank value would read as 0, which would silently turn this alert off.
-    unexplainedCustomers: form.get('unexplainedCustomers') ? Math.round(clamp(form.get('unexplainedCustomers'), 0, 10_000_000, DEFAULT_SETTINGS.unexplainedCustomers)) : current.unexplainedCustomers,
-    watchCustomers: form.get('watchCustomers') ? Math.round(clamp(form.get('watchCustomers'), 0, 10_000_000, DEFAULT_SETTINGS.watchCustomers)) : current.watchCustomers,
-    simultaneousAreas: form.get('simultaneousAreas') ? Math.round(clamp(form.get('simultaneousAreas'), 0, 20, DEFAULT_SETTINGS.simultaneousAreas)) : current.simultaneousAreas,
-    simultaneousCustomers: form.get('simultaneousCustomers') ? Math.round(clamp(form.get('simultaneousCustomers'), 1_000, 10_000_000, DEFAULT_SETTINGS.simultaneousCustomers)) : current.simultaneousCustomers,
+    unexplainedCustomers: Math.round(clamp(form.get('unexplainedCustomers'), 0, 10_000_000, current.unexplainedCustomers)),
+    watchCustomers: Math.round(clamp(form.get('watchCustomers'), 0, 10_000_000, current.watchCustomers)),
+    simultaneousAreas,
+    simultaneousCustomers: Math.round(clamp(form.get('simultaneousCustomers'), 1_000, 10_000_000, current.simultaneousCustomers)),
     states,
     webhookUrl: webhookUrl || undefined,
-    emailTo: String(form.get('emailTo') ?? '').trim() || undefined,
+    emailTo: emailTo === null ? current.emailTo : emailTo || undefined,
   };
-  await writeDoc(PATHS.settings, next);
-  revalidateTag('settings', 'max');
+  try {
+    await writeDoc(PATHS.settings, next);
+  } catch (err) {
+    console.error('write settings failed:', err);
+    return { error: 'Could not save settings. Try again in a minute.' };
+  }
+  updateTag('settings');
   revalidatePath('/', 'layout');
   return { ok: 'Saved. The next poll uses these settings.' };
 }

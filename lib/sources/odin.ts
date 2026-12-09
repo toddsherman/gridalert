@@ -54,15 +54,17 @@ export async function readOdin(now = Date.now()): Promise<OdinRow[]> {
     const newest = Math.max(...rows.map((r) => Date.parse(r.reportedstarttime ?? '')).filter(Number.isFinite));
     if (!Number.isFinite(newest) || now - newest > MAX_START_AGE_MS) throw new Error('ODIN has stopped updating');
   }
-  return rows.map((r) => {
-    const id = String(r.utility_id ?? '');
-    const raw = /^\d+$/.test(id) ? Number(id) : (SLUG_TO_EIA[id] ?? null);
+  return rows.flatMap((r): OdinRow[] => {
+    const fipsRaw = String(r.communitydescriptor ?? '').trim();
+    if (!/^\d{4,5}$/.test(fipsRaw)) return [];
+    const id = String(r.utility_id ?? '').trim().toLowerCase();
+    const raw = /^\d+$/.test(id) ? Number(id) : (Object.hasOwn(SLUG_TO_EIA, id) ? SLUG_TO_EIA[id] : null);
     const eiaId = raw != null ? (MERGED_EIA[raw] ?? raw) : null;
-    return {
+    return [{
       eiaId,
       utilityName: String(r.name ?? '').replace(/,[^,]*$/, ''),
-      fips: String(r.communitydescriptor ?? '').padStart(5, '0'),
+      fips: fipsRaw.padStart(5, '0'),
       customersOut: requireCount(r.metersaffected, 'ODIN metersaffected'),
-    };
+    }];
   });
 }

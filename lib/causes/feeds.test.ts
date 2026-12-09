@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
-import { convectiveDayStart, parseFires, parseGusts, parseKp, parseQuakes, parseStormReports, parseWeatherAlerts, readGusts, readKp, readStormReports, within } from './feeds.ts';
+import { convectiveDayStart, parseFires, parseGusts, parseKp, parseQuakes, parseStormReports, parseWeatherAlerts, readGusts, readKp, readStormReports, readWeatherAlerts, within } from './feeds.ts';
 
 const feature = (properties: object) => ({ properties });
 
@@ -52,9 +52,19 @@ describe('storm reports', () => {
 });
 
 describe('other sources', () => {
-  it('reads wildfires, skipping rows with no county', () => {
-    const doc = { features: [{ attributes: { IncidentName: 'Oak', POOFips: '06037', IncidentSize: 2500, FireDiscoveryDateTime: 1000 } }, { attributes: { IncidentName: 'Elm', FireDiscoveryDateTime: 1000 } }] };
-    assert.deepEqual(parseFires(doc), [{ name: 'Oak', fips: '06037', acres: 2500, discoveredAt: 1000 }]);
+  it('reads wildfires, padding short FIPS and skipping rows with no county', () => {
+    const doc = {
+      features: [
+        { attributes: { IncidentName: 'Oak', POOFips: '06037', IncidentSize: 2500, FireDiscoveryDateTime: 1000 } },
+        { attributes: { IncidentName: 'Pine', POOFips: ' 6037 ', IncidentSize: 1200, FireDiscoveryDateTime: 2000 } },
+        { attributes: { IncidentName: 'Blank', POOFips: '   ', IncidentSize: 500, FireDiscoveryDateTime: 2000 } },
+        { attributes: { IncidentName: 'Elm', FireDiscoveryDateTime: 1000 } },
+      ],
+    };
+    assert.deepEqual(parseFires(doc), [
+      { name: 'Oak', fips: '06037', acres: 2500, discoveredAt: 1000 },
+      { name: 'Pine', fips: '06037', acres: 1200, discoveredAt: 2000 },
+    ]);
   });
 
   it('reads earthquakes', () => {
@@ -164,8 +174,10 @@ describe('readGusts', () => {
     assert.equal(gusts.length, asked.length);
   });
 
-  it('treats an empty answer as no reports, not a failure', async () => {
+  it('treats an empty or whitespace-only answer as no reports, not a failure', async () => {
     globalThis.fetch = (async () => new Response(null, { status: 204 })) as typeof fetch;
+    assert.deepEqual(await readGusts(['KPIT']), []);
+    globalThis.fetch = (async () => new Response('  \n\t ')) as typeof fetch;
     assert.deepEqual(await readGusts(['KPIT']), []);
   });
 
@@ -184,6 +196,18 @@ describe('readGusts', () => {
   it('asks for nothing when there are no stations', async () => {
     globalThis.fetch = (async () => assert.fail('should not fetch')) as typeof fetch;
     assert.deepEqual(await readGusts([]), []);
+  });
+});
+
+describe('readWeatherAlerts', () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it('asks for nothing when there are no states', async () => {
+    globalThis.fetch = (async () => assert.fail('should not fetch')) as typeof fetch;
+    assert.deepEqual(await readWeatherAlerts([], new Date(Date.UTC(2026, 10, 3, 18))), []);
   });
 });
 

@@ -1,3 +1,4 @@
+import { BlobPreconditionFailedError } from '@vercel/blob';
 import centroidsJson from '../data/county-centroids.json' with { type: 'json' };
 import windStationsJson from '../data/wind-stations.json' with { type: 'json' };
 import { biggestJump, latestRise } from './alerts/trail.ts';
@@ -96,7 +97,7 @@ function surgeOf(a: OpenAlert, engine: EngineState, peoplePerCustomer: number): 
 }
 
 /** The most customers this blackout has lost in one go so far. */
-const jumpOf = (a: OpenAlert, engine: EngineState, peoplePerCustomer: number) => (engine.trail ? Math.round(biggestJump(engine.trail, a.key, Date.parse(a.startedAt ?? a.openedAt), JUMP_WINDOW_MS) / peoplePerCustomer) : 0);
+const jumpOf = (a: OpenAlert, engine: EngineState, peoplePerCustomer: number, since = Date.parse(a.startedAt ?? a.openedAt)) => (engine.trail ? Math.round(biggestJump(engine.trail, a.key, since, JUMP_WINDOW_MS) / peoplePerCustomer) : 0);
 
 /** Keep the last distinct reading. A record from before this check isn't held back. */
 function nextReading(b: Blackout | undefined, area: AreaNow, peoplePerCustomer: number, at: string): CountReading {
@@ -122,6 +123,8 @@ export function syncBlackouts(prev: Blackout[], engine: EngineState, snapshot: S
     const surge = surgeOf(a, engine, peoplePerCustomer);
     // An explanation is final, which must not let an old storm hide a new blackout in the same place.
     const reopened = existing?.cause === 'explained' && (surge?.surgeCustomers ?? 0) >= LARGE_CUSTOMERS && existing.checkFrom !== surge?.surgeAt;
+    const checkFrom = reopened ? surge?.surgeAt : existing?.checkFrom;
+    const jump = jumpOf(a, engine, peoplePerCustomer, Date.parse(checkFrom ?? a.startedAt ?? a.openedAt));
     byId.set(id, {
       ...(existing ?? { id, key: a.key, scope: a.scope, startedAt: a.startedAt ?? a.openedAt, openedAt: a.openedAt, cause: 'checking' as CauseStatus, evidence: [], checked: [], utilityCauses: [] }),
       ...(reopened && { cause: 'checking' as CauseStatus, evidence: [], checked: [], checkReads: {}, checkFrom: surge?.surgeAt, explainedAt: undefined, unexplainedNoticeAt: undefined, explainedNoticeAt: undefined }),
@@ -136,7 +139,7 @@ export function syncBlackouts(prev: Blackout[], engine: EngineState, snapshot: S
       peakCustomers,
       peakAt: !existing || a.peakPeople > existing.peakPeople ? at : existing.peakAt,
       ...surge,
-      jumpCustomers: Math.max(existing?.jumpCustomers ?? 0, jumpOf(a, engine, peoplePerCustomer)),
+      jumpCustomers: reopened ? Math.max(surge?.surgeCustomers ?? 0, jump) : Math.max(existing?.jumpCustomers ?? 0, jump),
       reading: nextReading(existing, area, peoplePerCustomer, at),
       utilities: area.customers >= peakCustomers || !existing ? area.utilities : existing.utilities,
       counties: [...new Set([...(existing?.counties ?? []), ...area.counties])].slice(0, MAX_COUNTIES),
@@ -272,7 +275,8 @@ export function withNews(b: Blackout, log: NewsLog, now: number): Blackout {
   const found = news.filter((i) => i.at >= from && (i.official ? large || isAbout(i, area) : isAbout(i, area))).map((i) => entryOf(i, !i.official || namesArea(i.title, area)));
   const read = log.through ? { newsThrough: new Date(log.through).toISOString() } : {};
   if (!found.length) return { ...b, ...read };
-  const byTitle = new Map([...(b.timeline ?? []), ...found].map((e) => [e.title.toLowerCase(), e]));
+  const byUrl = new Map([...(b.timeline ?? []), ...found].map((e) => [e.url, e]));
+  const byTitle = new Map([...byUrl.values()].map((e) => [e.title.toLowerCase(), e]));
   const kept = [...byTitle.values()].sort((x, y) => rank(x) - rank(y) || x.at.localeCompare(y.at)).slice(0, TIMELINE_SIZE);
   return { ...b, ...read, timeline: kept.sort((x, y) => x.at.localeCompare(y.at)) };
 }
@@ -311,17 +315,30 @@ export function withStatements(b: Blackout, found: Statement[]): Blackout {
 /** Read one blackout's new stories. Off without a key, and run after alerts so it can't delay one. */
 export async function refreshStatements(now: Date): Promise<void> {
   if (!process.env.ANTHROPIC_API_KEY) return;
-  const list = (await readDoc<Blackout[]>(PATHS.blackouts, { fresh: true }))?.value ?? [];
+  const stored = await readDoc<Blackout[]>(PATHS.blackouts, { fresh: true });
+  const list = stored?.value ?? [];
   const due = statementsDue(list, now.getTime());
-  if (!due) return;
+  if (!due || !stored) return;
   const stories = unreadStories(due).slice(0, MAX_ARTICLES);
-  await writeDoc(PATHS.blackouts, list.map((b) => (b.id === due.id ? withRead(b, stories.map((s) => s.url)) : b)));
+  try {
+    await swapDoc(PATHS.blackouts, trimBlackouts(list.map((b) => (b.id === due.id ? withRead(b, stories.map((s) => s.url)) : b))), stored.etag);
+  } catch (err) {
+    if (err instanceof BlobPreconditionFailedError) return;
+    throw err;
+  }
   const articles = await readArticles(stories);
   const reading = articles.length ? await extractStatements(statementClient(), due.label, eastern(due.startedAt), articles, now.toISOString()) : null;
   if (!reading?.statements.length) return;
   // That took a while, so this goes onto the list as it is now. If a poll got in first, it's skipped.
   const latest = await readDoc<Blackout[]>(PATHS.blackouts, { fresh: true });
-  if (latest) await swapDoc(PATHS.blackouts, latest.value.map((b) => (b.id === due.id ? withStatements(b, reading.statements) : b)), latest.etag);
+  if (latest) {
+    try {
+      await swapDoc(PATHS.blackouts, trimBlackouts(latest.value.map((b) => (b.id === due.id ? withStatements(b, reading.statements) : b))), latest.etag);
+    } catch (err) {
+      if (err instanceof BlobPreconditionFailedError) return;
+      throw err;
+    }
+  }
 }
 
 /** Oldest records go first, with far more room for large ones, and anything open stays. */
@@ -368,7 +385,8 @@ export function causeLine(b: Blackout): string | undefined {
 }
 
 function notice(kind: AlertKind, b: Blackout, detail: string, at: string): AlertEvent {
-  return { id: `${b.id}:${kind}`, kind, key: b.key, scope: b.scope, label: b.label, at, people: b.people, peakPeople: b.peakPeople, customers: b.peakCustomers, openedAt: b.openedAt, detail, link: '/#alerts', areas: [b.label] };
+  const id = b.checkFrom ? `${b.id}:${b.checkFrom}:${kind}` : `${b.id}:${kind}`;
+  return { id, kind, key: b.key, scope: b.scope, label: b.label, at, people: b.people, peakPeople: b.peakPeople, customers: b.peakCustomers, openedAt: b.openedAt, detail, link: '/#alerts', areas: [b.label] };
 }
 
 /** The report worth an alert, if there is one. Anyone can publish one headline, so a lone unknown site doesn't count. */

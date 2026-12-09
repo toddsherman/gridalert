@@ -89,6 +89,9 @@ export const primaryState = (name: string) => name.split(', ')[1]?.split('-')[0]
 export function spanLabel(t: number[]): string {
   if (t.length < 2) return 'Trend';
   const hours = (t[t.length - 1] - t[0]) / 3_600_000;
-  if (hours < 36) return `Last ${Math.max(1, Math.round(hours))} ${Math.round(hours) === 1 ? 'hour' : 'hours'}`;
+  if (hours < 36) {
+    const h = Math.max(1, Math.round(hours));
+    return `Last ${h} ${h === 1 ? 'hour' : 'hours'}`;
+  }
   return `Last ${Math.round(hours / 24)} days`;
 }

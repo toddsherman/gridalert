@@ -81,6 +81,12 @@ async function fetchJsonDoc(cfg: JsonConfig): Promise<any> {
   return getJson(url, { headers, body: cfg.body });
 }
 
+function visibleRows(list: any[], cfg: JsonConfig): any[] {
+  if (!cfg.areaField || !cfg.excludeAreas?.length) return list;
+  const exclude = new Set(cfg.excludeAreas.map((s) => s.toLowerCase()));
+  return list.filter((row) => !exclude.has(String(getPath(row, cfg.areaField) ?? '').toLowerCase()));
+}
+
 /** Read a JSON feed through a declarative field mapping. */
 export async function readJson(cfg: JsonConfig): Promise<Reading> {
   const doc = await fetchJsonDoc(cfg);
@@ -93,10 +99,7 @@ export async function readJson(cfg: JsonConfig): Promise<Reading> {
   if (cfg.listPath !== undefined) {
     const list = getPath(doc, cfg.listPath);
     if (!Array.isArray(list)) throw new Error(`listPath "${cfg.listPath}" is not an array`);
-    const exclude = new Set((cfg.excludeAreas ?? []).map((s) => s.toLowerCase()));
-    const rows = cfg.areaField
-      ? list.filter((row) => !exclude.has(String(getPath(row, cfg.areaField) ?? '').toLowerCase()))
-      : list;
+    const rows = visibleRows(list, cfg);
     const out = (row: unknown) => (cfg.outField ? toCount(getPath(row, cfg.outField)) : 1);
     // Without this a renamed field reads as every row having nobody out.
     expectShape(!cfg.outField || !rows.length || rows.some((row) => getPath(row, cfg.outField) !== undefined), `outField "${cfg.outField}"`);
@@ -131,7 +134,7 @@ export async function readJson(cfg: JsonConfig): Promise<Reading> {
 export async function readJsonCauses(cfg: JsonConfig): Promise<PlacedCause[]> {
   const list = getPath(await fetchJsonDoc(cfg), cfg.listPath);
   if (!Array.isArray(list)) throw new Error(`listPath "${cfg.listPath}" is not an array`);
-  return list
+  return visibleRows(list, cfg)
     .map((row): PlacedCause => {
       const name = cfg.areaField ? getPath(row, cfg.areaField) : undefined;
       return {

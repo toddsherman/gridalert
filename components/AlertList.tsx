@@ -72,7 +72,7 @@ function Said({ area }: { area: AlertArea }) {
           </li>
         ))}
         {area.timeline.map((e) => (
-          <li key={e.url}>
+          <li key={`${e.url}:${e.at}`}>
             <span className="tabular text-muted">{e.at}</span> {e.official ? 'Official' : e.deliberate ? 'Unconfirmed' : 'News'}, {e.source}:{' '}
             <a href={e.url} target="_blank" rel="noreferrer" className="underline">
               {e.title}

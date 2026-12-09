@@ -18,7 +18,11 @@ export function TrackRecord({ record, level }: { record: Summary; level: number 
       <div>
         <h2 className="font-serif text-xl font-semibold tracking-tight">Track record</h2>
         <p className="explanation-copy mt-1 text-[15px] text-ink-2">
-          Since {easternDay(record.since)}. Most outages are small and never come near an alert.{record.rows.length > 0 && ` The ones that reached half the alert level of ${num(level)} customers are listed, with what was found.`}
+          Since {easternDay(record.since)}. Most outages are small and never come near an alert.
+          {record.rows.length > 0 &&
+            (level > 0
+              ? ` The ones that reached half the alert level of ${num(level)} customers are listed, with what was found.`
+              : ' The largest outages are listed, with what was found.')}
         </p>
       </div>
       <dl className="card grid grid-cols-2 divide-line overflow-hidden sm:grid-cols-4 sm:divide-x">

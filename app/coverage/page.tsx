@@ -3,7 +3,7 @@ import { CoverageTable, type CoverageRow } from '@/components/CoverageTable';
 import { getHealth, getSnapshot } from '@/lib/data';
 import { eastern, num } from '@/lib/format';
 import { type CheckHealth, feedNotes } from '@/lib/health';
-import { unmonitored, utilityByEia } from '@/lib/registry';
+import { customersOf as registryCustomersOf, sources, unmonitored, utilityByEia } from '@/lib/registry';
 
 export const revalidate = 60;
 export const metadata: Metadata = { title: 'Coverage | GridAlert' };
@@ -19,7 +19,8 @@ const METHOD_LABEL: Record<string, string> = {
   pmtiles: 'Map tile metadata',
 };
 
-const customersOf = (ids: number[]) => ids.reduce((s, id) => s + (utilityByEia.get(id)?.customers ?? 0), 0);
+const sourceById = new Map(sources.map((s) => [s.id, s]));
+const eiaCustomers = (ids: number[]) => ids.reduce((s, id) => s + (utilityByEia.get(id)?.customers ?? 0), 0);
 
 /** Public wording for why a utility has no feed. Internal notes stay in the data files. */
 function gapReason(notes: string): string {
@@ -41,34 +42,38 @@ export default async function CoveragePage() {
   const checks = Object.entries(health?.checks ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const failing = checks.filter(([, c]) => c.failsInARow > 0);
   const notes = snapshot ? feedNotes(snapshot, Date.parse(snapshot.generatedAt)) : [];
-  const live: CoverageRow[] = (snapshot?.utilities ?? []).map((u) => ({
-    id: u.id,
-    name: u.name,
-    customers: customersOf(u.eiaIds) || (u.customersServed ?? 0),
-    method: METHOD_LABEL[u.method] ?? u.method,
-    granularity: u.granularity,
-    health: u.health,
-    out: u.customersOut,
-    mapUrl: u.mapUrl,
-    reason: u.health === 'ok' ? undefined : u.frozenSince ? `Answers, but has not updated since ${eastern(u.frozenSince)} ET.` : 'Feed is not responding.',
-  }));
+  const live: CoverageRow[] = (snapshot?.utilities ?? []).map((u) => {
+    const src = sourceById.get(u.id);
+    return {
+      id: u.id,
+      name: u.name,
+      customers: (src ? registryCustomersOf(src) : eiaCustomers(u.eiaIds)) || (u.customersServed ?? 0),
+      method: METHOD_LABEL[u.method] ?? u.method,
+      granularity: u.granularity,
+      health: u.health,
+      out: u.customersOut,
+      mapUrl: u.mapUrl,
+      reason: u.health === 'ok' ? undefined : u.frozenSince ? `Answers, but has not updated since ${eastern(u.frozenSince)} ET.` : 'Feed is not responding.',
+    };
+  });
   const liveEia = new Set((snapshot?.utilities ?? []).flatMap((u) => u.eiaIds));
+  const odinLive = Boolean(snapshot && !snapshot.odinDown);
   const gaps: CoverageRow[] = unmonitored
     .filter((u) => !u.eiaIds.some((id) => liveEia.has(id)))
     .map((u) => ({
       id: u.id,
       name: u.name,
-      customers: customersOf(u.eiaIds),
+      customers: eiaCustomers(u.eiaIds),
       method: u.method === 'odin-only' ? 'DOE ODIN' : 'No feed',
       granularity: u.granularity ?? '',
-      health: u.method === 'odin-only' ? 'ok' : 'none',
+      health: u.method === 'odin-only' ? (odinLive ? 'ok' : 'down') : 'none',
       out: 0,
       mapUrl: u.mapUrl,
-      reason: u.method === 'odin-only' ? undefined : gapReason(u.notes),
+      reason: u.method === 'odin-only' ? (odinLive ? undefined : "DOE's ODIN feed is not updating.") : gapReason(u.notes),
     }));
   const rows = [...live, ...gaps].sort((a, b) => b.customers - a.customers);
 
-  const pct = snapshot ? Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100) : 0;
+  const pct = snapshot?.customersTotal ? Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100) : 0;
 
   const methods = new Map<string, number>();
   for (const r of rows) methods.set(r.method, (methods.get(r.method) ?? 0) + 1);

@@ -46,11 +46,17 @@ export function unzipSingle(zip: Buffer): string {
   return zlib.inflateRawSync(zip.subarray(ZIP_HEADER + nameLength + extraLength), { maxOutputLength: MAX_FILE_BYTES }).toString('utf8');
 }
 
-const ENTITIES: Record<string, string> = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>', nbsp: ' ' };
+const ENTITIES: Record<string, string> = {
+  amp: '&', quot: '"', apos: "'", lt: '<', gt: '>', nbsp: ' ',
+  ldquo: '“', rdquo: '”', lsquo: '‘', rsquo: '’', mdash: '—', ndash: '–', hellip: '…',
+};
 /** Decode HTML entities. A number past the end of Unicode stays as it is, since it would otherwise throw. */
 export const decodeEntities = (text: string) =>
   text.replace(/&(?:#(\d+|x[\da-f]+)|(\w+));/gi, (all, code, name) => {
-    if (!code) return ENTITIES[name] ?? all;
+    if (!code) {
+      const key = name.toLowerCase();
+      return Object.hasOwn(ENTITIES, key) ? ENTITIES[key] : all;
+    }
     const point = code[0].toLowerCase() === 'x' ? Number.parseInt(code.slice(1), 16) : Number(code);
     return point <= 0x10ffff ? String.fromCodePoint(point) : all;
   });
@@ -71,8 +77,9 @@ function parseGkgRow(line: string): NewsItem[] {
   const places = placesOf(c[COLUMN.locations] ?? '');
   const url = safeUrl(c[COLUMN.url] ?? '');
   if (!title || !places.length || !url) return [];
-  const d = c[COLUMN.date];
-  const at = Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8), +d.slice(8, 10), +d.slice(10, 12), +d.slice(12, 14));
+  const d = c[COLUMN.date] ?? '';
+  const at = /^\d{14}$/.test(d) ? Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8), +d.slice(8, 10), +d.slice(10, 12), +d.slice(12, 14)) : NaN;
+  if (!Number.isFinite(at)) return [];
   return [{ at, source: c[COLUMN.source], url, title, places }];
 }
 
@@ -92,7 +99,7 @@ export function distanceKm([lon1, lat1]: [number, number], [lon2, lat2]: [number
   const dLat = (lat2 - lat1) * rad;
   const dLon = (lon2 - lon1) * rad;
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
-  return 6371 * 2 * Math.asin(Math.sqrt(a));
+  return 6371 * 2 * Math.asin(Math.sqrt(Math.min(1, a)));
 }
 
 export interface NewsArea {
@@ -132,7 +139,7 @@ const GRID = /electric(?:al|ity)? (?:grid|sector|utilit\w*|system|infrastructure
 
 /** Statements about the grid from an RSS or Atom feed, newest first as published. */
 export function parseOfficial(xml: string, source: string): NewsItem[] {
-  return [...xml.matchAll(/<(item|entry)>(.*?)<\/\1>/gs)].flatMap((m): NewsItem[] => {
+  return [...xml.matchAll(/<(item|entry)(?:\s[^>]*)?>(.*?)<\/\1>/gs)].flatMap((m): NewsItem[] => {
     const block = m[2];
     const title = decodeEntities((block.match(/<title[^>]*>(.*?)<\/title>/s)?.[1] ?? '').replace(/<!\[CDATA\[|\]\]>/g, '').trim());
     const at = Date.parse(block.match(/<(?:pubDate|published|updated)>(.*?)<\//)?.[1] ?? '');
@@ -145,7 +152,7 @@ export function parseOfficial(xml: string, source: string): NewsItem[] {
 /** Almost nothing here is about the grid, so a page that's changed has to show up some other way. */
 export async function readOfficialFeed(feed: (typeof OFFICIAL_FEEDS)[number]): Promise<NewsItem[]> {
   const xml = await getText(feed.url);
-  expectShape(/<(?:rss|feed)\b/.test(xml) && /<(?:item|entry)>/.test(xml), `${feed.name} feed`);
+  expectShape(/<(?:rss|feed)\b/.test(xml) && /<(?:item|entry)(?:\s[^>]*)?>/.test(xml), `${feed.name} feed`);
   return parseOfficial(xml, feed.source);
 }
 

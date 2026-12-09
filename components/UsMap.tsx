@@ -29,8 +29,13 @@ export function UsMap({ counties, metros, peoplePerCustomer }: { counties: Recor
           const [x, y] = point;
           const flip = x > MAP_WIDTH - 150;
           return (
-            <a key={m.cbsa} href={`${BASE_PATH}/metros/${m.cbsa}`} aria-label={`${m.name}: about ${num(m.estimatedPeople)} people`}>
-              <circle cx={x} cy={y} r={Math.max(5, 11 - i)} className="metro-dot" data-tip={`${m.name}|About ${num(m.estimatedPeople)} people (${num(m.customersOut)} customers)`} />
+            <a
+              key={m.cbsa}
+              href={`${BASE_PATH}/metros/${m.cbsa}`}
+              aria-label={`${m.name}: about ${num(m.estimatedPeople)} people`}
+              data-tip={`${m.name}|About ${num(m.estimatedPeople)} people (${num(m.customersOut)} customers)`}
+            >
+              <circle cx={x} cy={y} r={Math.max(5, 11 - i)} className="metro-dot" />
               <text x={x + (flip ? -13 : 13)} y={y + 4} textAnchor={flip ? 'end' : 'start'} className={`metro-label${i >= LABELLED_ON_PHONES ? ' metro-label-extra' : ''}`}>
                 {shortMetro(m.name)} {compact(m.estimatedPeople)}
               </text>
@@ -43,7 +48,7 @@ export function UsMap({ counties, metros, peoplePerCustomer }: { counties: Recor
         <span className="flex flex-wrap items-center gap-3">
           {HEAT_BINS.map((edge, i) => (
             <span key={edge} className="flex items-center gap-1.5">
-              <span className={`swatch-${i + 1} inline-block h-3 w-3 rounded-[3px]`} aria-hidden />
+              <span className={`swatch-${i + 1} inline-block h-3 w-3 rounded-[3px] border border-ink/15`} aria-hidden />
               <span className="tabular">{edge === Infinity ? `${compact(HEAT_BINS[i - 1])}+` : `< ${compact(edge)}`}</span>
             </span>
           ))}

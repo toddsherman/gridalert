@@ -59,7 +59,14 @@ function toArea(b: Blackout): AlertArea {
 const latest = (...times: Array<string | undefined>) => times.filter((t): t is string => Boolean(t)).sort().at(-1) ?? '';
 
 function blackoutCard(b: Blackout, sentAt: string): AlertCard {
-  const status = b.cause === 'explained' ? 'Stood down: a cause was found.' : b.resolvedAt ? 'Power is mostly back. No cause has been found.' : 'Ongoing. Nothing ordinary explains it yet.';
+  const status =
+    b.cause === 'explained'
+      ? 'Stood down: a cause was found.'
+      : b.resolvedAt
+        ? b.blindSince
+          ? 'Closed with no reading: data for this area stopped.'
+          : 'Power is mostly back. No cause has been found.'
+        : 'Ongoing. Nothing ordinary explains it yet.';
   return {
     id: b.id,
     title: b.deliberateNoticeAt ? `Reported as deliberate, unconfirmed: ${b.label}` : `Unexplained blackout: ${b.label}`,
@@ -107,7 +114,7 @@ export default async function HomePage() {
   // eslint-disable-next-line react-hooks/purity
   const cards = recentAlerts(blackouts, outages, Date.now());
 
-  const coverage = snapshot ? Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100) : null;
+  const coverage = snapshot?.customersTotal ? Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100) : null;
   const readout: Array<[string, string]> = [
     [num(sources.length), 'utility maps'],
     [String(metros.length), 'metro areas'],

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { formatEvent } from './alerts/notify.ts';
 import { areaNames, findSimultaneous, unrelated } from './simultaneous.ts';
 import { DEFAULT_SETTINGS, type Blackout, type Evidence } from './types.ts';
 
@@ -173,6 +174,51 @@ describe('findSimultaneous', () => {
     assert.ok(closed.list[0].closedAt);
     assert.deepEqual(closed.events, []);
     assert.deepEqual(findSimultaneous(closed.list, longGone.slice(0, 1), settings, '2026-11-04T18:00:00.000Z').events, []);
+  });
+
+  it('reports only checks common to every member, and warns if storm warnings were missing for any area', () => {
+    const partial = find([
+      blackout('Houston', 0, { checked: ['storm warnings', 'wildfires', 'earthquakes'] }),
+      blackout('Miami', 10, { checked: ['storm warnings', 'earthquakes'] }),
+      blackout('Atlanta', 20, { checked: ['storm warnings', 'earthquakes'] }),
+    ]);
+    assert.match(partial.events[0].detail, /No storm warnings or earthquakes found in any of them\./);
+    assert.doesNotMatch(partial.events[0].detail, /wildfires/);
+    assert.doesNotMatch(partial.events[0].detail, /Storm warnings could not be read/);
+
+    const missingStorms = find([
+      blackout('Houston', 0, { checked: ['storm warnings', 'earthquakes'] }),
+      blackout('Miami', 10, { checked: ['earthquakes'] }),
+      blackout('Atlanta', 20, { checked: ['storm warnings', 'earthquakes'] }),
+    ]);
+    assert.match(missingStorms.events[0].detail, /No earthquakes found in any of them\./);
+    assert.match(missingStorms.events[0].detail, /Storm warnings could not be read for every area, so a storm is not ruled out\./);
+
+    const noCommon = find([
+      blackout('Houston', 0, { checked: [] }),
+      blackout('Miami', 10, { checked: ['storm warnings'] }),
+      blackout('Atlanta', 20, { checked: ['storm warnings'] }),
+    ]);
+    assert.doesNotMatch(noCommon.events[0].detail, /No .* found in any of them/);
+    assert.match(noCommon.events[0].detail, /Storm warnings could not be read for every area, so a storm is not ruled out\./);
+  });
+
+  it('closes blind instead of claiming restored when any or all members lost data', () => {
+    const first = find(three());
+    const oneBlind = three().map((b, i) => ({ ...b, resolvedAt: AT, ...(i === 0 && { blindSince: iso(20) }) }));
+    const partialClose = findSimultaneous(first.list, oneBlind, settings, iso(50));
+    assert.equal(partialClose.events[0].kind, 'resolved');
+    assert.equal(partialClose.events[0].blind, true);
+    assert.match(partialClose.events[0].detail, /Data stopped for Houston/);
+    assert.match(partialClose.events[0].detail, /isn't known whether the power is back/);
+    assert.match(formatEvent(partialClose.events[0]).title, /^Closed with no reading:/);
+
+    const allBlind = three().map((b) => ({ ...b, resolvedAt: AT, blindSince: iso(20) }));
+    const fullClose = findSimultaneous(first.list, allBlind, settings, iso(50));
+    assert.equal(fullClose.events[0].kind, 'resolved');
+    assert.equal(fullClose.events[0].blind, true);
+    assert.match(fullClose.events[0].detail, /Data stopped for these areas/);
+    assert.match(formatEvent(fullClose.events[0]).title, /^Closed with no reading:/);
   });
 });
 

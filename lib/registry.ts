@@ -41,12 +41,28 @@ const all = sourcesJson as unknown as AnySource[];
 export const sources = all.filter((s): s is Source => RUNNABLE_METHODS.has(s.method));
 export const unmonitored = all.filter((s): s is UnmonitoredSource => !RUNNABLE_METHODS.has(s.method));
 
-const sourceIds = new Set(sources.map((s) => s.id));
+export const sourceById = new Map(sources.map((s) => [s.id, s]));
+
+const eiaSourceCount = new Map<number, number>();
+for (const s of sources) {
+  for (const id of new Set(s.eiaIds)) eiaSourceCount.set(id, (eiaSourceCount.get(id) ?? 0) + 1);
+}
+
+/**
+ * The state a feed is scoped to when one utility's EIA number is split across
+ * several per-state feeds (such as PacifiCorp). Single-feed utilities keep their
+ * full territory even when config.state is set as a county-lookup fallback.
+ */
+export function scopedState(source: Source): string | undefined {
+  const state = 'state' in source.config ? source.config.state : undefined;
+  if (!state) return undefined;
+  return source.eiaIds.some((id) => (eiaSourceCount.get(id) ?? 0) > 1) ? state : undefined;
+}
 
 /** Whether an alert's area is still watched. San Juan was dropped, and its records go out of sight with it. */
 export function watched(key: string): boolean {
   if (key.startsWith('metro:')) return metroByCbsa.has(key.slice('metro:'.length));
-  if (key.startsWith('utility:')) return sourceIds.has(key.slice('utility:'.length));
+  if (key.startsWith('utility:')) return sourceById.has(key.slice('utility:'.length));
   return true;
 }
 

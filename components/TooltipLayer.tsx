@@ -1,11 +1,10 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 /** One shared tooltip for every element carrying data-tip="Title|Detail". */
 export function TooltipLayer() {
   const [tip, setTip] = useState<{ title: string; detail: string; x: number; y: number } | null>(null);
-  const box = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const show = (el: Element, x: number, y: number) => {
@@ -35,9 +34,9 @@ export function TooltipLayer() {
   }, []);
 
   if (!tip) return null;
-  const left = Math.min(tip.x + 14, (typeof window === 'undefined' ? 1200 : window.innerWidth) - 260);
+  const left = Math.max(8, Math.min(tip.x + 14, (typeof window === 'undefined' ? 1200 : window.innerWidth) - 260));
   return (
-    <div ref={box} role="status" style={{ left, top: Math.max(8, tip.y - 58) }} className="card pointer-events-none fixed z-50 w-max max-w-[248px] px-3 py-2 text-xs">
+    <div role="status" style={{ left, top: Math.max(8, tip.y - 58) }} className="card pointer-events-none fixed z-50 w-max max-w-[248px] px-3 py-2 text-xs">
       <div className="font-semibold text-ink">{tip.title}</div>
       {tip.detail && <div className="tabular text-ink-2">{tip.detail}</div>}
     </div>

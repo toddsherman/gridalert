@@ -88,3 +88,31 @@ it('does not count an incident twice when two tiles show it', () => {
   readTile(rows, 11, totals, seen);
   assert.equal(totals.get('Wind'), 7);
 });
+
+it('does not drop multiple incidents when ids are missing', () => {
+  const totals = new Map<string, number>();
+  const seen = new Set<string>();
+  const rows = [
+    { desc: { cust_a: { val: 4 }, cause: { 'EN-US': 'Wind' } } },
+    { desc: { cust_a: { val: 6 }, cause: { 'EN-US': 'Wind' } } },
+    { desc: { inc_id: 0, cust_a: { val: 3 }, cause: { 'EN-US': 'Tree' } } },
+    { desc: { inc_id: 0, cust_a: { val: 3 }, cause: { 'EN-US': 'Tree' } } },
+  ];
+  readTile(rows, 9, totals, seen);
+  assert.equal(totals.get('Wind'), 10);
+  assert.equal(totals.get('Tree'), 3);
+  assert.ok(!seen.has('undefined'));
+});
+
+it('ignores truncated cluster polylines instead of emitting bogus quadkeys', () => {
+  assert.equal(decodePoint(''), null);
+  assert.equal(decodePoint('_p~iF'), null);
+  assert.equal(decodePoint('~~~~'), null);
+  const children = readTile([
+    { id: 'c1', desc: { cluster: true }, geom: { p: ['_p~iF'] } },
+    { id: 'c2', desc: { cluster: true }, geom: { p: [''] } },
+    { id: 'c3', desc: { cluster: true }, geom: { p: ['_p~iF~ps|U'] } },
+  ], 9, new Map(), new Set());
+  assert.equal(children.length, 1);
+  assert.equal(children[0], quadkey(-120.2, 38.5, 11));
+});

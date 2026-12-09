@@ -149,7 +149,7 @@ export function assess(area: CauseArea, world: World): { evidence: Evidence[]; c
   const checked: CauseCheck[] = [];
   if (world.weather) checked.push('storm warnings');
   if (world.reports) checked.push('storm reports');
-  if (world.gusts && area.stations?.size) checked.push('gusts during a Wind Advisory');
+  if (world.weather && world.gusts && area.stations?.size) checked.push('gusts during a Wind Advisory');
   if (world.fires) checked.push('wildfires');
   if (world.quakes) checked.push('earthquakes');
   if (world.kp) checked.push('space weather');

@@ -1,5 +1,6 @@
 import { BlobPreconditionFailedError } from '@vercel/blob';
 import webpush from 'web-push';
+import { pool } from '../sources/http.ts';
 import { PATHS, readDoc, swapDoc } from '../store.ts';
 import { type Message, siteUrl } from './notify.ts';
 
@@ -14,8 +15,10 @@ const CONCURRENCY = 50;
 const PUSH_TIMEOUT_MS = 10_000;
 /** A push message holds about 4 KB, and alert details quote headlines. */
 const MAX_BODY = 600;
-/** The service says the subscription is gone or was never valid, so it won't work later either. */
-const DEAD = new Set([400, 403, 404, 410]);
+/** The service says the subscription is gone, so it won't work later either. */
+const DEAD = new Set([404, 410]);
+const RETRY_BASE_MS = 25;
+const RETRY_JITTER_MS = 50;
 
 export function isPushEndpoint(endpoint: string): boolean {
   try {
@@ -30,7 +33,9 @@ export function isPushEndpoint(endpoint: string): boolean {
 async function updateSubscribers(change: (subs: PushSubscriptions) => PushSubscriptions): Promise<PushSubscriptions> {
   for (let attempt = 0; ; attempt++) {
     const stored = await readDoc<PushSubscriptions>(PATHS.push, { fresh: true });
-    const next = change(stored?.value ?? []);
+    const current = stored?.value ?? [];
+    const next = change(current);
+    if (next === current) return current;
     try {
       await swapDoc(PATHS.push, next, stored?.etag ?? null);
       return next;
@@ -38,6 +43,7 @@ async function updateSubscribers(change: (subs: PushSubscriptions) => PushSubscr
       // With no etag, losing the race to create the list fails differently.
       const raced = err instanceof BlobPreconditionFailedError || !stored;
       if (!raced || attempt >= 4) throw err;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_MS + Math.random() * RETRY_JITTER_MS));
     }
   }
 }
@@ -54,7 +60,7 @@ export async function addSubscriber(sub: webpush.PushSubscription): Promise<bool
 }
 
 export async function removeSubscriber(endpoint: string): Promise<void> {
-  await updateSubscribers((subs) => subs.filter((s) => s.endpoint !== endpoint));
+  await updateSubscribers((subs) => (subs.some((s) => s.endpoint === endpoint) ? subs.filter((s) => s.endpoint !== endpoint) : subs));
 }
 
 function payload(m: Message): string {
@@ -97,7 +103,7 @@ export async function sendTest(sub: webpush.PushSubscription, m: Message): Promi
  * Send to everyone signed up and say how many it reached. Throws only when every one failed
  * for a reason that might pass, so the caller can try again without sending anyone it twice.
  */
-export async function sendToSubscribers(m: Message): Promise<number> {
+export async function sendToSubscribers(m: Message, deadline?: number): Promise<number> {
   if (!vapid()) return 0;
   const stored = await readDoc<PushSubscriptions>(PATHS.push, { fresh: true });
   const subs = stored?.value ?? [];
@@ -105,16 +111,20 @@ export async function sendToSubscribers(m: Message): Promise<number> {
   let reached = 0;
   let failed = 0;
   const dead = new Set<string>();
-  for (let i = 0; i < subs.length; i += CONCURRENCY) {
-    const batch = subs.slice(i, i + CONCURRENCY);
-    const results = await Promise.allSettled(batch.map((s) => webpush.sendNotification(s, text, { timeout: PUSH_TIMEOUT_MS })));
-    results.forEach((r, j) => {
-      if (r.status === 'fulfilled') reached++;
-      else if (DEAD.has(r.reason?.statusCode)) dead.add(batch[j].endpoint);
+  await pool(subs, CONCURRENCY, async (s) => {
+    if (deadline && Date.now() >= deadline) {
+      failed++;
+      return;
+    }
+    try {
+      await webpush.sendNotification(s, text, { timeout: PUSH_TIMEOUT_MS });
+      reached++;
+    } catch (err) {
+      if (DEAD.has((err as { statusCode?: number })?.statusCode ?? 0)) dead.add(s.endpoint);
       else failed++;
-    });
-  }
-  if (dead.size) await updateSubscribers((list) => list.filter((s) => !dead.has(s.endpoint))).catch((err) => console.error('pruning subscriptions failed:', err));
+    }
+  });
+  if (dead.size) await updateSubscribers((list) => (list.some((s) => dead.has(s.endpoint)) ? list.filter((s) => !dead.has(s.endpoint)) : list)).catch((err) => console.error('pruning subscriptions failed:', err));
   if (!reached && failed) throw new Error(`all ${failed} browser deliveries failed`);
   return reached;
 }

@@ -19,6 +19,8 @@ describe('classifyCause', () => {
     ['Planned Construction', 'planned'],
     ['Preventive Maintenance', 'planned'],
     ['PSPS', 'planned'],
+    ['Public Safety Power Shutoff', 'planned'],
+    ['Public Safety Shutoff', 'planned'],
     ['Storm/Weather', 'weather'],
     ['Tree Contact', 'tree'],
     ['Palm Frond', 'tree'],

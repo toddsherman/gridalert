@@ -80,7 +80,7 @@ function SourceList({ title, note, items }: { title: string; note: string; items
 }
 
 export function HowItWorks({ snapshot, settings }: { snapshot: Snapshot | null; settings: Settings }) {
-  const coverage = snapshot ? Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100) : null;
+  const coverage = snapshot && snapshot.customersTotal > 0 ? Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100) : null;
   const outages: Source[] = [
     ['Utility outage maps', `the ${num(sources.length)} maps utilities publish for their customers, mostly through Kubra and ArcGIS, read every five minutes`],
     ['DOE’s ODIN feed', 'outages utilities report to the Department of Energy, filling in where there’s no map to read'],
@@ -110,8 +110,24 @@ export function HowItWorks({ snapshot, settings }: { snapshot: Snapshot | null; 
       <div className="grid gap-6 md:grid-cols-2">
         <Section title="When it sends an alert">
           <dl className="flex flex-col gap-2">
-            <Term name="Unexplained blackout">{num(settings.unexplainedCustomers)} or more customers go out within 30 minutes with nothing ordinary found, or {num(settings.unexplainedCustomers * 3)} or more at any speed. Speed matters most: storms build over hours, while failures and deliberate acts hit at once.</Term>
-            <Term name="Simultaneous blackouts">{settings.simultaneousAreas} or more unrelated areas of {num(settings.simultaneousCustomers)} or more customers starting within 30 minutes, with nothing ordinary found in any of them.</Term>
+            <Term name="Unexplained blackout">
+              {settings.unexplainedCustomers > 0 ? (
+                <>
+                  {num(settings.unexplainedCustomers)} or more customers go out within 30 minutes with nothing ordinary found, or {num(settings.unexplainedCustomers * 3)} or more at any speed. Speed matters most: storms build over hours, while failures and deliberate acts hit at once.
+                </>
+              ) : (
+                'Currently turned off in settings.'
+              )}
+            </Term>
+            <Term name="Simultaneous blackouts">
+              {settings.simultaneousAreas >= 2 ? (
+                <>
+                  {settings.simultaneousAreas} or more unrelated areas of {num(settings.simultaneousCustomers)} or more customers starting within 30 minutes, with nothing ordinary found in any of them.
+                </>
+              ) : (
+                'Currently turned off in settings.'
+              )}
+            </Term>
             <Term name="Reported as deliberate">a headline points to a deliberate act, and a major outlet, two separate outlets or a federal agency reports it. It&apos;s marked unconfirmed and doesn&apos;t change the cause.</Term>
           </dl>
           <p>The first two wait up to an hour for the count to move, because a count stuck on one number is often a bad reading. A follow-up says when a cause turns up or the power comes back. Smaller outages, about a dozen a day, are tracked but never sent.{settings.watchCustomers > 0 && settings.unexplainedCustomers > 0 && ` A sudden one of ${num(settings.watchCustomers)} or more customers with nothing found goes to GridAlert's owner alone, to check the alert level is set right.`}</p>

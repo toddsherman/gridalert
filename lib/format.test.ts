@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { startedAgo, threadsSearch, xSearch } from './format.ts';
+import { spanLabel, startedAgo, threadsSearch, xSearch } from './format.ts';
 
 const query = (url: string) => new URL(url).searchParams.get('q');
 
@@ -40,4 +40,13 @@ it('says how long ago in plain words', () => {
 
 it('copes with a clock a little behind the data', () => {
   assert.equal(ago(-2), 'Just now');
+});
+
+it('describes chart spans with proper singular and plural hours', () => {
+  assert.equal(spanLabel([]), 'Trend');
+  assert.equal(spanLabel([NOW]), 'Trend');
+  assert.equal(spanLabel([NOW - 15 * 60_000, NOW]), 'Last 1 hour');
+  assert.equal(spanLabel([NOW - 60 * 60_000, NOW]), 'Last 1 hour');
+  assert.equal(spanLabel([NOW - 2 * 3_600_000, NOW]), 'Last 2 hours');
+  assert.equal(spanLabel([NOW - 48 * 3_600_000, NOW]), 'Last 2 days');
 });

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { applyChecks } from './blackouts.ts';
-import { outcomeOf, spanOf, trackRecord } from './record.ts';
+import { outcomeOf, RECENT_ALERT_MS, spanOf, summarizeBlackouts, trackRecord } from './record.ts';
+import { watched } from './registry.ts';
+import { outageDetail } from './simultaneous.ts';
 import type { Blackout, Evidence, SimultaneousOutage } from './types.ts';
 
 const LEVEL = 50_000;
@@ -104,5 +106,94 @@ describe('when a cause is found', () => {
     assert.equal(first.explainedAt, after(35));
     assert.equal(applyChecks(first, QUIET, [], new Date(after(40))).explainedAt, after(35));
     assert.equal(applyChecks(blackout({ resolvedAt: undefined }), QUIET, [], new Date(after(35))).explainedAt, undefined);
+  });
+});
+
+describe('summarizeBlackouts', () => {
+  const HOUR = 3_600_000;
+  const NOW = Date.parse(START) + 100 * HOUR;
+  const iso = (ms: number) => new Date(ms).toISOString();
+
+  it('produces byte-for-byte equivalent recentAlerts, trackRecord, SimultaneousBanner props, and openUnknownCount', () => {
+    const openUnknown = blackout({ id: 'open-unknown', startedAt: iso(NOW - 2 * HOUR), resolvedAt: undefined, cause: 'unknown', peakCustomers: 60_000, jumpCustomers: 60_000, unexplainedNoticeAt: iso(NOW - HOUR) });
+    const openExplained = blackout({ id: 'open-explained', startedAt: iso(NOW - 3 * HOUR), resolvedAt: undefined, cause: 'explained', evidence: [gust], peakCustomers: 70_000, jumpCustomers: 55_000, explainedAt: iso(NOW - 2 * HOUR) });
+    const recentClosedAlert = blackout({ id: 'recent-alert', startedAt: iso(NOW - 30 * HOUR), resolvedAt: iso(NOW - 10 * HOUR), cause: 'unknown', peakCustomers: 65_000, unexplainedNoticeAt: iso(NOW - 29 * HOUR) });
+    const oldClosedAlert = blackout({ id: 'old-alert', startedAt: iso(NOW - 90 * HOUR), resolvedAt: iso(NOW - 60 * HOUR), cause: 'unknown', peakCustomers: 65_000, unexplainedNoticeAt: iso(NOW - 89 * HOUR) });
+    const oldClosedArchive = blackout({ id: 'old-archive', startedAt: iso(NOW - 80 * HOUR), resolvedAt: iso(NOW - 70 * HOUR), cause: 'explained', peakCustomers: 10_000 });
+    const simClosedMember = blackout({ id: 'sim-closed-member', startedAt: iso(NOW - 5 * HOUR), resolvedAt: iso(NOW - HOUR), cause: 'unknown', peakCustomers: 25_000 });
+    const simRecentClosedMember = blackout({ id: 'sim-recent-member', startedAt: iso(NOW - 30 * HOUR), resolvedAt: iso(NOW - 20 * HOUR), cause: 'unknown', peakCustomers: 25_000 });
+    const simOldStoodDownMember = blackout({ id: 'sim-old-member', startedAt: iso(NOW - 90 * HOUR), resolvedAt: iso(NOW - 85 * HOUR), cause: 'explained', peakCustomers: 25_000 });
+    const unwatchedOpen = blackout({ id: 'unwatched-open', key: 'metro:41980', label: 'San Juan, PR', startedAt: iso(NOW - HOUR), resolvedAt: undefined, cause: 'unknown', peakCustomers: 80_000, unexplainedNoticeAt: iso(NOW - 30 * 60_000) });
+
+    const allBlackouts = [
+      openUnknown,
+      openExplained,
+      recentClosedAlert,
+      oldClosedAlert,
+      oldClosedArchive,
+      simClosedMember,
+      simRecentClosedMember,
+      simOldStoodDownMember,
+      unwatchedOpen,
+    ];
+
+    const outages: SimultaneousOutage[] = [
+      { id: 'sim-active', startedAt: iso(NOW - 5 * HOUR), members: ['open-unknown', 'sim-closed-member'], noticeAt: iso(NOW - 4 * HOUR) },
+      { id: 'sim-recent', startedAt: iso(NOW - 30 * HOUR), members: ['sim-recent-member'], noticeAt: iso(NOW - 29 * HOUR), restoredAt: iso(NOW - 20 * HOUR), closedAt: iso(NOW - 10 * HOUR) },
+      { id: 'sim-old-stood-down', startedAt: iso(NOW - 90 * HOUR), members: ['sim-old-member'], noticeAt: iso(NOW - 89 * HOUR), standDownAt: iso(NOW - 80 * HOUR) },
+    ];
+
+    const settings = { unexplainedCustomers: LEVEL };
+    const summary = summarizeBlackouts(allBlackouts, outages, settings, NOW);
+    const fullVisible = allBlackouts.filter((b) => watched(b.key));
+
+    // Verify excluded archive / old / unwatched records are omitted from summary.active
+    const activeIds = new Set(summary.active.map((b) => b.id));
+    assert.equal(activeIds.has('old-alert'), false);
+    assert.equal(activeIds.has('old-archive'), false);
+    assert.equal(activeIds.has('sim-old-member'), false);
+    assert.equal(activeIds.has('unwatched-open'), false);
+    assert.equal(activeIds.has('open-unknown'), true);
+    assert.equal(activeIds.has('open-explained'), true);
+    assert.equal(activeIds.has('recent-alert'), true);
+    assert.equal(activeIds.has('sim-closed-member'), true);
+    assert.equal(activeIds.has('sim-recent-member'), true);
+
+    // 1. trackRecord equivalence
+    assert.deepEqual(summary.trackRecord, trackRecord(fullVisible, outages, settings));
+    assert.equal(summary.unexplainedCustomers, LEVEL);
+
+    // 2. openUnknownCount equivalence
+    assert.equal(summary.openUnknownCount, fullVisible.filter((b) => b.cause === 'unknown' && !b.resolvedAt).length);
+
+    // 3. SimultaneousBanner active & outageDetail equivalence
+    const bannerProps = (list: Blackout[]) =>
+      outages
+        .filter((o) => !o.standDownAt && list.some((b) => o.members.includes(b.id) && !b.resolvedAt))
+        .map((o) => outageDetail(o, list));
+    assert.deepEqual(bannerProps(summary.active), bannerProps(fullVisible));
+
+    // 4. recentAlerts inputs equivalence (matching app/page.tsx:95-109)
+    const latest = (...times: Array<string | undefined>) => times.filter((t): t is string => Boolean(t)).sort().at(-1) ?? '';
+    const recent = (...times: Array<string | undefined>) => NOW - Date.parse(latest(...times)) <= RECENT_ALERT_MS;
+    const recentIdsAndMembers = (list: Blackout[]) => {
+      const out: Array<{ id: string; sentAt: string; memberIds: string[] }> = [];
+      for (const b of list) {
+        const sentAt = b.unexplainedNoticeAt ?? b.deliberateNoticeAt;
+        if (!sentAt) continue;
+        if (!b.resolvedAt || recent(sentAt, b.deliberateNoticeAt, b.explainedNoticeAt, b.resolvedAt)) {
+          out.push({ id: b.id, sentAt, memberIds: [b.id] });
+        }
+      }
+      for (const o of outages) {
+        const members = o.members.flatMap((id) => list.find((b) => b.id === id) ?? []);
+        if (!members.length) continue;
+        if ((!o.standDownAt && !o.restoredAt) || recent(o.noticeAt, o.standDownAt, o.restoredAt)) {
+          out.push({ id: o.id, sentAt: o.noticeAt, memberIds: members.map((m) => m.id) });
+        }
+      }
+      return out.sort((a, b) => b.sentAt.localeCompare(a.sentAt));
+    };
+    assert.deepEqual(recentIdsAndMembers(summary.active), recentIdsAndMembers(fullVisible));
   });
 });

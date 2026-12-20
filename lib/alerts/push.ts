@@ -19,6 +19,9 @@ const MAX_BODY = 600;
 const DEAD = new Set([404, 410]);
 const RETRY_BASE_MS = 25;
 const RETRY_JITTER_MS = 50;
+const BASE64URL = /^[A-Za-z0-9_-]+={0,2}$/;
+const INVALID_SUBSCRIPTION_MESSAGE =
+  /subscription (?:p256dh|auth|endpoint)|subscription must have 'auth' and 'p256dh'|No user (?:public key|auth) provided for encryption|pass in a subscription with at least an endpoint|Public key is not valid for specified curve/i;
 
 export function isPushEndpoint(endpoint: string): boolean {
   try {
@@ -27,6 +30,38 @@ export function isPushEndpoint(endpoint: string): boolean {
   } catch {
     return false;
   }
+}
+
+function decodeBase64Url(value: string): Buffer | null {
+  if (!BASE64URL.test(value)) return null;
+  const unpadded = value.replace(/=+$/, '');
+  const padLen = value.length - unpadded.length;
+  if (unpadded.length % 4 === 1) return null;
+  if (padLen > 0 && value.length % 4 !== 0) return null;
+  const buf = Buffer.from(unpadded, 'base64url');
+  if (buf.toString('base64url') !== unpadded) return null;
+  return buf;
+}
+
+/** An uncompressed P-256 public key is 65 bytes starting with 0x04, encoded as base64url. */
+export function isValidP256dh(key: string): boolean {
+  const buf = decodeBase64Url(key);
+  return buf !== null && buf.length === 65 && buf[0] === 0x04;
+}
+
+/** A Web Push auth secret is 16 bytes, encoded as base64url. */
+export function isValidAuth(key: string): boolean {
+  const buf = decodeBase64Url(key);
+  return buf !== null && buf.length === 16;
+}
+
+/** Local web-push / crypto errors caused by malformed subscription data before any HTTP response. */
+export function isInvalidSubscriptionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const { statusCode, code, message } = err as { statusCode?: number; code?: string; message?: string };
+  if (statusCode !== undefined) return false;
+  if (code === 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY') return true;
+  return typeof message === 'string' && INVALID_SUBSCRIPTION_MESSAGE.test(message);
 }
 
 /** Change the list, starting over if a sign-up or a send changed it first. */
@@ -83,20 +118,19 @@ export async function sendToOne(sub: webpush.PushSubscription, m: Message): Prom
 }
 
 /**
- * A test the reader asked for, sent to their browser alone. It goes back on the list first, so a
- * device that had fallen off is signed up again by testing. 'gone' means its push service says
- * the subscription no longer works, which only signing up again can fix.
+ * A test the reader asked for, sent to their browser alone. Once it delivers, the browser is kept
+ * on the list so a device that had fallen off is signed up again by testing. 'gone' means its push
+ * service says the subscription no longer works, which only signing up again can fix.
  */
 export async function sendTest(sub: webpush.PushSubscription, m: Message): Promise<'sent' | 'gone' | 'full'> {
-  if (!(await addSubscriber(sub))) return 'full';
   try {
     await sendToOne(sub, m);
-    return 'sent';
   } catch (err) {
-    if (!DEAD.has((err as { statusCode?: number }).statusCode ?? 0)) throw err;
+    if (!DEAD.has((err as { statusCode?: number })?.statusCode ?? 0)) throw err;
     await removeSubscriber(sub.endpoint).catch((e) => console.error('removing a dead subscription failed:', e));
     return 'gone';
   }
+  return (await addSubscriber(sub)) ? 'sent' : 'full';
 }
 
 /**
@@ -120,7 +154,7 @@ export async function sendToSubscribers(m: Message, deadline?: number): Promise<
       await webpush.sendNotification(s, text, { timeout: PUSH_TIMEOUT_MS });
       reached++;
     } catch (err) {
-      if (DEAD.has((err as { statusCode?: number })?.statusCode ?? 0)) dead.add(s.endpoint);
+      if (DEAD.has((err as { statusCode?: number })?.statusCode ?? 0) || isInvalidSubscriptionError(err)) dead.add(s.endpoint);
       else failed++;
     }
   });

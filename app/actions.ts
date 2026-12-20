@@ -2,15 +2,18 @@
 
 import type webpush from 'web-push';
 import { z } from 'zod';
-import { siteUrl } from '@/lib/alerts/notify';
-import { addSubscriber, isPushEndpoint, removeSubscriber, sendTest, sendToOne } from '@/lib/alerts/push';
+import { siteUrl } from '../lib/alerts/notify.ts';
+import { addSubscriber, isInvalidSubscriptionError, isPushEndpoint, isValidAuth, isValidP256dh, removeSubscriber, sendTest, sendToOne } from '../lib/alerts/push.ts';
 
 export type SignUpResult = { ok: true } | { error: string };
 
 const Subscription = z.object({
   endpoint: z.string().url().max(2048).refine(isPushEndpoint),
   expirationTime: z.number().nullish(),
-  keys: z.object({ p256dh: z.string().min(1).max(256), auth: z.string().min(1).max(256) }),
+  keys: z.object({
+    p256dh: z.string().min(1).max(256).refine(isValidP256dh),
+    auth: z.string().min(1).max(256).refine(isValidAuth),
+  }),
 });
 
 const INVALID_PUSH_STATUS = new Set([400, 404, 410]);
@@ -21,17 +24,17 @@ export async function signUpAction(subscription: webpush.PushSubscription): Prom
   if (!parsed.success) return { error: "This browser's alert details weren't accepted." };
   const sub = parsed.data as webpush.PushSubscription;
   try {
-    if (!(await addSubscriber(sub))) return { error: 'Sign-ups are full for now.' };
     try {
       await sendToOne(sub, { title: 'GridAlert alerts are on', body: "You'll get an alert here when a large blackout has no explanation.", url: siteUrl() });
     } catch (err) {
-      const statusCode = (err as { statusCode?: number }).statusCode;
-      if (statusCode !== undefined && INVALID_PUSH_STATUS.has(statusCode)) {
-        await removeSubscriber(sub.endpoint).catch(() => {});
+      const statusCode = (err as { statusCode?: number })?.statusCode;
+      if ((statusCode !== undefined && INVALID_PUSH_STATUS.has(statusCode)) || isInvalidSubscriptionError(err)) {
         return { error: "This browser's alert details weren't accepted." };
       }
       console.error('welcome failed:', err);
+      return { error: "Couldn't turn on alerts right now. Try again in a minute." };
     }
+    if (!(await addSubscriber(sub))) return { error: 'Sign-ups are full for now.' };
     return { ok: true };
   } catch (err) {
     console.error('sign-up failed:', err);

@@ -1,5 +1,6 @@
 import { xSearch } from '../format.ts';
 import { BASE_PATH, PUBLIC_URL } from '../site.ts';
+import { publicFetch } from '../sources/http.ts';
 import type { AlertEvent, Settings } from '../types.ts';
 
 export interface Message {
@@ -115,20 +116,27 @@ const ntfyAuth = (): Record<string, string> => (process.env.NTFY_TOKEN ? { autho
  */
 export async function checkIn(settings: Settings): Promise<boolean> {
   if (!settings.webhookUrl || !isNtfy(settings.webhookUrl)) return false;
-  const res = await fetch(`${settings.webhookUrl.replace(/\/$/, '')}/${HEARTBEAT_SEQUENCE}`, {
+  const res = await publicFetch(`${settings.webhookUrl.replace(/\/$/, '')}/${HEARTBEAT_SEQUENCE}`, {
     method: 'POST',
     body: `GridAlert hasn't finished a poll in over 40 minutes, so blackouts may be going unreported. Check ${siteUrl()}/api/health`,
     headers: { in: HEARTBEAT_DELAY, title: 'GridAlert has stopped', priority: 'high', tags: 'rotating_light', ...ntfyAuth() },
+    maxRedirects: 0,
     signal: AbortSignal.timeout(10_000),
   });
-  if (!res.ok) throw new Error(`heartbeat HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`heartbeat HTTP ${res.status}`);
+  }
   return true;
 }
 
 async function sendWebhook(target: string, m: Message): Promise<void> {
   const { body, headers } = webhookRequest(target, m);
-  const res = await fetch(target, { method: 'POST', body, headers, signal: AbortSignal.timeout(10_000) });
-  if (!res.ok) throw new Error(`webhook HTTP ${res.status}`);
+  const res = await publicFetch(target, { method: 'POST', body, headers, maxRedirects: 0, signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`webhook HTTP ${res.status}`);
+  }
 }
 
 async function sendEmail(to: string, m: Message): Promise<void> {

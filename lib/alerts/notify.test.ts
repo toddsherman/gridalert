@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import dns from 'node:dns';
+import http from 'node:http';
 import { afterEach, describe, it } from 'node:test';
 import { type AlertEvent, DEFAULT_SETTINGS } from '../types.ts';
 import { checkIn, deliver, FEEDS_KEY, formatEvent, webhookRequest } from './notify.ts';
@@ -212,5 +214,47 @@ describe('deliver', () => {
   it('reports the channel that took it', async () => {
     globalThis.fetch = (async () => new Response('{}')) as unknown as typeof fetch;
     assert.deepEqual((await deliver(message, { ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.sh/t' })).channels, ['webhook']);
+  });
+});
+
+describe('webhook SSRF protection', () => {
+  const realLookup = dns.promises.lookup;
+  const realFetch = globalThis.fetch;
+  const message = { title: 'T', body: 'B', url: 'https://x.test/a' };
+  afterEach(() => {
+    dns.promises.lookup = realLookup;
+    globalThis.fetch = realFetch;
+  });
+
+  it('rejects webhook and checkIn targets resolving to loopback without connecting', async () => {
+    let hits = 0;
+    const server = http.createServer((_, res) => {
+      hits++;
+      res.writeHead(200);
+      res.end('ok');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    try {
+      dns.promises.lookup = (async () => [{ address: '127.0.0.1', family: 4 }]) as unknown as typeof dns.promises.lookup;
+      await assert.rejects(deliver(message, { ...DEFAULT_SETTINGS, webhookUrl: `http://ssrf-hook.example.test:${port}/hook` }));
+      await assert.rejects(checkIn({ ...DEFAULT_SETTINGS, webhookUrl: `http://ntfy.ssrf.example.test:${port}/topic` }));
+      assert.equal(hits, 0);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('does not follow redirects on webhook or checkIn POSTs', async () => {
+    const asked: string[] = [];
+    globalThis.fetch = (async (url: string, init?: { redirect?: string }) => {
+      assert.equal(init?.redirect, 'manual');
+      asked.push(url);
+      return new Response(null, { status: 302, headers: { location: 'https://other.example.test/internal' } });
+    }) as unknown as typeof fetch;
+
+    await assert.rejects(deliver(message, { ...DEFAULT_SETTINGS, webhookUrl: 'https://hooks.example.test/hook' }), /Redirects are not allowed/);
+    await assert.rejects(checkIn({ ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.example.test/topic' }), /Redirects are not allowed/);
+    assert.deepEqual(asked, ['https://hooks.example.test/hook', 'https://ntfy.example.test/topic/gridalert-heartbeat']);
   });
 });

@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
 import { z } from 'zod';
-import { pool, readBody, safeUrl } from '../sources/http.ts';
+import { pool, publicFetch, readBody } from '../sources/http.ts';
 import type { Statement, TimelineEntry } from '../types.ts';
 import { decodeEntities } from './news.ts';
 
@@ -89,17 +89,13 @@ export function articleText(html: string): string {
   return text.length >= MIN_ARTICLE_CHARS ? text.slice(0, MAX_ARTICLE_CHARS) : '';
 }
 
-/** Fetch a page, checking every redirect. These addresses come from the outside world. */
+/** Fetch a page, checking every redirect and pinning DNS to public IPs. These addresses come from the outside world. */
 async function fetchPage(url: string): Promise<Response | null> {
-  let next = safeUrl(url);
-  for (let hop = 0; next && hop <= MAX_REDIRECTS; hop++) {
-    const res = await fetch(next, { headers: { 'user-agent': 'GridAlert/1.0 (public outage monitor)' }, redirect: 'manual', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    const location = res.headers.get('location');
-    if (res.status < 300 || res.status >= 400 || !location) return res;
-    await res.body?.cancel().catch(() => {});
-    next = safeUrl(new URL(location, next).href);
-  }
-  return null;
+  return publicFetch(url, {
+    headers: { 'user-agent': 'GridAlert/1.0 (public outage monitor)' },
+    maxRedirects: MAX_REDIRECTS,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
 }
 
 /** Read what can be read. A page that refuses or has moved is skipped, never worked around. */

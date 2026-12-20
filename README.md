@@ -162,7 +162,8 @@ Vercel Firewall rate limit if traffic ever becomes a problem.
 |---|---|
 | `BLOB_READ_WRITE_TOKEN` | State storage, set by the Blob integration |
 | `CRON_SECRET` | Authorizes the collector route |
-| `NTFY_TOKEN` | Optional. An access token from a free ntfy account. Without one ntfy counts its limits by sender address, which Vercel shares, and can refuse GridAlert |
+| `NTFY_TOKEN` | Optional. An access token from a free ntfy account. Without one ntfy counts its limits by sender address, which Vercel shares, and can refuse GridAlert. Sent only to `https://ntfy.sh` by default unless `NTFY_HOST` is explicitly set for a self-hosted ntfy server |
+| `NTFY_HOST` | Optional. Exact hostname of a self-hosted ntfy server (e.g. `ntfy.example.com`) to receive `NTFY_TOKEN` instead of `ntfy.sh` |
 | `ADMIN_TOKEN` | Signs in to `/settings` |
 | `VAPID_PRIVATE_KEY`, `NEXT_PUBLIC_VAPID_PUBLIC_KEY` | Browser push |
 | `RESEND_API_KEY`, `ALERT_EMAIL_FROM` | Optional email alerts |

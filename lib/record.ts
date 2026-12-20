@@ -1,6 +1,7 @@
 import { alertBar, LARGE_CUSTOMERS } from './causes/rules.ts';
 import { num, plural } from './format.ts';
-import type { Blackout, Settings, SimultaneousOutage } from './types.ts';
+import { watched } from './registry.ts';
+import { type Blackout, DEFAULT_SETTINGS, type Settings, type SimultaneousOutage } from './types.ts';
 
 /**
  * The track record shown on the page: what GridAlert has tracked, which outages came near the
@@ -11,6 +12,8 @@ import type { Blackout, Settings, SimultaneousOutage } from './types.ts';
 /** An outage is listed once it's this share of the alert level, so the near misses show too. */
 const LISTED_SHARE = 0.5;
 const ROWS = 6;
+/** An alert stays on the page this long after it last changed, for anyone tapping it late. */
+export const RECENT_ALERT_MS = 48 * 3_600_000;
 
 export interface RecordRow {
   id: string;
@@ -36,6 +39,24 @@ export interface TrackRecord {
   /** High-priority alerts sent, simultaneous ones included. */
   alerts: number;
   rows: RecordRow[];
+}
+
+/** Compact view of state/blackouts.json for public pages, kept well below Next.js's 2 MiB cache limit. */
+export interface BlackoutsSummary {
+  active: Blackout[];
+  trackRecord: TrackRecord;
+  openUnknownCount: number;
+  /** The threshold used to compute trackRecord, so page copy always matches the numbers shown. */
+  unexplainedCustomers: number;
+}
+
+export function emptyBlackoutsSummary(unexplainedCustomers = DEFAULT_SETTINGS.unexplainedCustomers): BlackoutsSummary {
+  return {
+    active: [],
+    trackRecord: { since: undefined, tracked: 0, reached: 0, explained: 0, alerts: 0, rows: [] },
+    openUnknownCount: 0,
+    unexplainedCustomers,
+  };
 }
 
 /** "35 minutes", or hours once that reads better. */
@@ -77,5 +98,40 @@ export function trackRecord(blackouts: Blackout[], outages: SimultaneousOutage[]
     explained: reached.filter((b) => b.cause === 'explained').length,
     alerts: blackouts.filter(alerted).length + outages.length,
     rows: listed.slice(0, ROWS).map((b) => ({ id: b.id, label: b.label, link: b.link, startedAt: b.startedAt, customers: b.peakCustomers, outcome: outcomeOf(b, level), alerted: alerted(b) })),
+  };
+}
+
+const latestTime = (...times: Array<string | undefined>) => times.filter((t): t is string => Boolean(t)).sort().at(-1) ?? '';
+
+const isRecent = (now: number, ...times: Array<string | undefined>) => {
+  const last = latestTime(...times);
+  return Boolean(last) && now - Date.parse(last) <= RECENT_ALERT_MS;
+};
+
+/** Precompute the compact summary served by / and /map from the canonical blackouts list. */
+export function summarizeBlackouts(
+  blackouts: Blackout[],
+  outages: SimultaneousOutage[],
+  settings: Pick<Settings, 'unexplainedCustomers'>,
+  now: number = Date.now(),
+): BlackoutsSummary {
+  const visible = blackouts.filter((b) => watched(b.key));
+  const simultaneousMembers = new Set<string>();
+  for (const o of outages) {
+    if ((!o.standDownAt && (!o.closedAt || !o.restoredAt)) || isRecent(now, o.noticeAt, o.standDownAt, o.restoredAt)) {
+      for (const id of o.members) simultaneousMembers.add(id);
+    }
+  }
+  const active = visible.filter((b) => {
+    if (!b.resolvedAt) return true;
+    const sentAt = b.unexplainedNoticeAt ?? b.deliberateNoticeAt;
+    if (sentAt && isRecent(now, sentAt, b.deliberateNoticeAt, b.explainedNoticeAt, b.resolvedAt)) return true;
+    return simultaneousMembers.has(b.id);
+  });
+  return {
+    active,
+    trackRecord: trackRecord(visible, outages, settings),
+    openUnknownCount: visible.filter((b) => b.cause === 'unknown' && !b.resolvedAt).length,
+    unexplainedCustomers: settings.unexplainedCustomers,
   };
 }

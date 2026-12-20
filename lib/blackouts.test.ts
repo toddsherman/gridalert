@@ -9,8 +9,10 @@ import { DEFAULT_SETTINGS, EMPTY_ENGINE, type AlertEvent, type Blackout, type En
 class PreconditionFailed extends Error {}
 
 let blackoutsDoc: { value: Blackout[]; etag: string } | null = null;
+let summaryDoc: unknown = null;
 let blackoutsVersion = 0;
 let writeDocCalls = 0;
+let summaryWriteDocCalls = 0;
 let swapDocCalls = 0;
 let onNextRead: (() => void) | null = null;
 let readArticlesCalls = 0;
@@ -18,21 +20,27 @@ let extractStatementsCalls = 0;
 let extractedStatements: Statement[] = [];
 
 const mockModule = (specifier: string, exports: Record<string, unknown>) =>
-  mock.module(specifier, { exports } as Parameters<typeof mock.module>[1]);
+  mock.module(specifier, { namedExports: exports } as Parameters<typeof mock.module>[1]);
 
 mockModule('@vercel/blob', { BlobPreconditionFailedError: PreconditionFailed, get: () => null, put: () => null });
 mockModule('./store.ts', {
-  PATHS: { blackouts: 'blackouts', news: 'news' },
-  readDoc: async () => {
+  PATHS: { blackouts: 'blackouts', blackoutsSummary: 'blackouts-summary', simultaneous: 'simultaneous', settings: 'settings', news: 'news' },
+  readDoc: async (path: string) => {
+    if (path === 'simultaneous' || path === 'settings' || path === 'news') return null;
     const seen = blackoutsDoc ? structuredClone(blackoutsDoc) : null;
     const hook = onNextRead;
     onNextRead = null;
     hook?.();
     return seen;
   },
-  writeDoc: async (_path: string, value: Blackout[]) => {
+  writeDoc: async (path: string, value: unknown) => {
+    if (path === 'blackouts-summary') {
+      summaryWriteDocCalls++;
+      summaryDoc = structuredClone(value);
+      return;
+    }
     writeDocCalls++;
-    blackoutsDoc = { value: structuredClone(value), etag: String(++blackoutsVersion) };
+    blackoutsDoc = { value: structuredClone(value as Blackout[]), etag: String(++blackoutsVersion) };
   },
   swapDoc: async (_path: string, value: Blackout[], etag: string | null) => {
     swapDocCalls++;
@@ -844,8 +852,10 @@ describe('refreshStatements concurrency safety', () => {
 
   beforeEach(() => {
     blackoutsDoc = null;
+    summaryDoc = null;
     blackoutsVersion = 0;
     writeDocCalls = 0;
+    summaryWriteDocCalls = 0;
     swapDocCalls = 0;
     onNextRead = null;
     readArticlesCalls = 0;
@@ -866,6 +876,7 @@ describe('refreshStatements concurrency safety', () => {
       await refreshStatements(now);
       assert.equal(swapDocCalls, 1);
       assert.equal(writeDocCalls, 0);
+      assert.equal(summaryWriteDocCalls, 0);
       assert.equal(readArticlesCalls, 0);
       assert.equal(extractStatementsCalls, 0);
       assert.equal(blackoutsDoc!.value[0].peakCustomers, 99_999);
@@ -876,7 +887,7 @@ describe('refreshStatements concurrency safety', () => {
     }
   });
 
-  it('uses swapDoc with stored etag and trims blackouts when marking reads and saving statements', async () => {
+  it('uses swapDoc with stored etag, trims blackouts, and refreshes blackoutsSummary when saving statements', async () => {
     const origKey = process.env.ANTHROPIC_API_KEY;
     process.env.ANTHROPIC_API_KEY = 'test-key';
     try {
@@ -886,11 +897,16 @@ describe('refreshStatements concurrency safety', () => {
       await refreshStatements(now);
       assert.equal(writeDocCalls, 0);
       assert.equal(swapDocCalls, 2);
+      assert.equal(summaryWriteDocCalls, 1);
       assert.equal(readArticlesCalls, 1);
       assert.equal(extractStatementsCalls, 1);
       assert.equal(blackoutsDoc!.value.length, 1_501);
       assert.equal(blackoutsDoc!.value[0].statementReads, 1);
       assert.equal(blackoutsDoc!.value[0].statements?.length, 1);
+      const summary = summaryDoc as { active: Blackout[]; trackRecord: { tracked: number } };
+      assert.equal(summary.active.length, 1);
+      assert.equal(summary.active[0].statements?.[0]?.quote, 'Substation fault');
+      assert.equal(summary.trackRecord.tracked, 1_501);
     } finally {
       if (origKey === undefined) delete process.env.ANTHROPIC_API_KEY;
       else process.env.ANTHROPIC_API_KEY = origKey;

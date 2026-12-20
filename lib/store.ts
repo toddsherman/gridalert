@@ -55,6 +55,7 @@ export const PATHS = {
   history: 'state/history.json',
   alerts: 'state/alerts.json',
   blackouts: 'state/blackouts.json',
+  blackoutsSummary: 'state/blackouts-summary.json',
   simultaneous: 'state/simultaneous.json',
   news: 'state/news.json',
   health: 'state/health.json',

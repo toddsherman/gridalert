@@ -4,14 +4,14 @@ import { SimultaneousBanner } from '@/components/Simultaneous';
 import { AlertGlyph } from '@/components/Status';
 import { TrendChart } from '@/components/TrendChart';
 import { UsMap } from '@/components/UsMap';
-import { getBlackouts, getCachedSettings, getHistory, getOpenAlerts, getSimultaneous, getSnapshot } from '@/lib/data';
+import { getBlackoutsSummary, getCachedSettings, getHistory, getOpenAlerts, getSimultaneous, getSnapshot } from '@/lib/data';
 import { compact, num, primaryState, spanLabel } from '@/lib/format';
 
 export const revalidate = 60;
 export const metadata: Metadata = { title: 'Map | GridAlert' };
 
 export default async function MapPage() {
-  const [snapshot, open, history, settings, blackouts, outages] = await Promise.all([getSnapshot(), getOpenAlerts(), getHistory(), getCachedSettings(), getBlackouts(), getSimultaneous()]);
+  const [snapshot, open, history, settings, summary, outages] = await Promise.all([getSnapshot(), getOpenAlerts(), getHistory(), getCachedSettings(), getBlackoutsSummary(), getSimultaneous()]);
 
   if (!snapshot) {
     return (
@@ -29,7 +29,7 @@ export default async function MapPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <SimultaneousBanner outages={outages} blackouts={blackouts} />
+      <SimultaneousBanner outages={outages} blackouts={summary.active} />
 
       <section className="flex flex-wrap items-end justify-between gap-4">
         <div>
@@ -48,7 +48,7 @@ export default async function MapPage() {
             <dt className="text-ink-2">No known cause</dt>
             <dd className="text-xl font-semibold">
               <Link href="/" className="hover:underline">
-                {blackouts.filter((b) => b.cause === 'unknown' && !b.resolvedAt).length}
+                {summary.openUnknownCount}
               </Link>
             </dd>
           </div>

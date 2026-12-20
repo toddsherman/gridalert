@@ -13,10 +13,11 @@ import { eastern, num, orList } from './format.ts';
 import { metroForCounty, withOldCodes } from './geo.ts';
 import { metrosFor, placer } from './places.ts';
 import { metroByCbsa, sources, utilityByEia } from './registry.ts';
+import { summarizeBlackouts } from './record.ts';
 import { readCauses } from './sources/read.ts';
 import type { PlacedCause, Source } from './sources/types.ts';
 import { PATHS, readDoc, swapDoc, writeDoc } from './store.ts';
-import type { AlertEvent, AlertKind, Blackout, CauseCheck, CauseStatus, CountReading, EngineState, Evidence, MetroUtility, OpenAlert, Settings, Snapshot, Statement, TimelineEntry, UtilityCause } from './types.ts';
+import { type AlertEvent, type AlertKind, type Blackout, type CauseCheck, type CauseStatus, type CountReading, DEFAULT_SETTINGS, type EngineState, type Evidence, type MetroUtility, type OpenAlert, type Settings, type SimultaneousOutage, type Snapshot, type Statement, type TimelineEntry, type UtilityCause } from './types.ts';
 
 const HOUR = 3_600_000;
 const UTILITY_CHECK_MS = HOUR / 4;
@@ -313,7 +314,7 @@ export function withStatements(b: Blackout, found: Statement[]): Blackout {
 }
 
 /** Read one blackout's new stories. Off without a key, and run after alerts so it can't delay one. */
-export async function refreshStatements(now: Date): Promise<void> {
+export async function refreshStatements(now: Date, settings?: Pick<Settings, 'unexplainedCustomers'>): Promise<void> {
   if (!process.env.ANTHROPIC_API_KEY) return;
   const stored = await readDoc<Blackout[]>(PATHS.blackouts, { fresh: true });
   const list = stored?.value ?? [];
@@ -332,12 +333,19 @@ export async function refreshStatements(now: Date): Promise<void> {
   // That took a while, so this goes onto the list as it is now. If a poll got in first, it's skipped.
   const latest = await readDoc<Blackout[]>(PATHS.blackouts, { fresh: true });
   if (latest) {
+    const updated = trimBlackouts(latest.value.map((b) => (b.id === due.id ? withStatements(b, reading.statements) : b)));
     try {
-      await swapDoc(PATHS.blackouts, trimBlackouts(latest.value.map((b) => (b.id === due.id ? withStatements(b, reading.statements) : b))), latest.etag);
+      await swapDoc(PATHS.blackouts, updated, latest.etag);
     } catch (err) {
       if (err instanceof BlobPreconditionFailedError) return;
       throw err;
     }
+    const [simultaneousDoc, settingsDoc] = await Promise.all([
+      readDoc<SimultaneousOutage[]>(PATHS.simultaneous, { fresh: true }),
+      settings ? Promise.resolve(null) : readDoc<Partial<Settings>>(PATHS.settings, { fresh: true }),
+    ]);
+    const effectiveSettings = settings ?? { ...DEFAULT_SETTINGS, ...settingsDoc?.value };
+    await writeDoc(PATHS.blackoutsSummary, summarizeBlackouts(updated, simultaneousDoc?.value ?? [], effectiveSettings, now.getTime()));
   }
 }
 
@@ -364,13 +372,18 @@ export async function updateBlackouts(prev: Blackout[], engine: EngineState, sna
   return synced.map((b) => (due.includes(b) ? applyChecks(b, world, statedById.get(b.id), now) : b));
 }
 
-/** One poll of blackout upkeep. */
-export async function refreshBlackouts(engine: EngineState, snapshot: Snapshot, peoplePerCustomer: number, now: Date): Promise<Blackout[]> {
+export interface BlackoutsRefresh {
+  blackouts: Blackout[];
+  /** Serialized stored document before this poll, or null if not yet in storage. */
+  previousJson: string | null;
+}
+
+/** One poll of blackout upkeep in memory. The caller commits once notices are folded in. */
+export async function refreshBlackouts(engine: EngineState, snapshot: Snapshot, peoplePerCustomer: number, now: Date): Promise<BlackoutsRefresh> {
   const stored = await readDoc<Blackout[]>(PATHS.blackouts, { fresh: true });
   const news = await within(refreshNews(now), 'news', NEWS_DEADLINE_MS);
-  const next = await updateBlackouts(stored?.value ?? [], engine, snapshot, peoplePerCustomer, now, news ?? NO_NEWS);
-  await writeDoc(PATHS.blackouts, trimBlackouts(next));
-  return next;
+  const blackouts = await updateBlackouts(stored?.value ?? [], engine, snapshot, peoplePerCustomer, now, news ?? NO_NEWS);
+  return { blackouts, previousJson: stored ? JSON.stringify(stored.value) : null };
 }
 
 /** Whether storm warnings couldn't be read on a poll that needed them. */

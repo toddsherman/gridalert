@@ -8,6 +8,7 @@ import { eastern, num } from './format.ts';
 import { collect, type LastGoodMap } from './collector.ts';
 import { type HealthDoc, hugeFeedsOut, ISSUE_POLLS, platformReadings, platformWrong } from './health.ts';
 import { customersOf, sources, watched } from './registry.ts';
+import { summarizeBlackouts } from './record.ts';
 import { refreshReports } from './reports.ts';
 import { findSimultaneous } from './simultaneous.ts';
 import { PATHS, readDoc, swapDoc, writeDoc } from './store.ts';
@@ -395,30 +396,52 @@ export async function runOnce(now = new Date()): Promise<RunResult> {
 
   // A failure here stops the high-priority alerts, which is why it counts and is reported below.
   let upkeepFailed = false;
-  const blackouts = await refreshBlackouts(engine, snapshot, settings.peoplePerCustomer, now).catch((err): Blackout[] => {
+  let blackouts: Blackout[] = [];
+  let previousBlackoutsJson: string | null = null;
+  let blackoutsLoaded = false;
+  try {
+    const refreshed = await refreshBlackouts(engine, snapshot, settings.peoplePerCustomer, now);
+    blackouts = refreshed.blackouts;
+    previousBlackoutsJson = refreshed.previousJson;
+    blackoutsLoaded = true;
+  } catch (err) {
     console.error('blackout update failed:', err);
     upkeepFailed = true;
-    return [];
-  });
+  }
 
   // These depend on the checks just run, so they join the outbox now. The outbox is
   // saved before each blackout is marked as notified, so a crash resends, not loses.
   let queued: AlertEvent[] = [];
   let sending = outbox;
-  try {
-    const due = blackouts.length ? await dueNotices(blackouts, settings, at) : null;
-    if (due?.events.length) {
-      queued = due.events.filter((e) => !outbox.some((item) => item.event.id === e.id));
-      const withNotices = [...outbox, ...queued.map((event) => ({ event, attempts: 0 }))];
-      etag = await swapDoc(PATHS.engine, { ...next, outbox: withNotices }, etag);
-      sending = withNotices;
-      await writeDoc(PATHS.blackouts, trimBlackouts(due.blackouts));
+  if (blackoutsLoaded) {
+    try {
+      const due = blackouts.length ? await dueNotices(blackouts, settings, at) : null;
+      let finalBlackouts = blackouts;
+      let simultaneous: SimultaneousOutage[] = [];
+      if (due) {
+        finalBlackouts = due.blackouts;
+        simultaneous = due.simultaneous;
+        if (due.events.length) {
+          queued = due.events.filter((e) => !outbox.some((item) => item.event.id === e.id));
+          const withNotices = [...outbox, ...queued.map((event) => ({ event, attempts: 0 }))];
+          etag = await swapDoc(PATHS.engine, { ...next, outbox: withNotices }, etag);
+          sending = withNotices;
+        }
+        if (due.changed) await writeDoc(PATHS.simultaneous, due.simultaneous);
+      } else {
+        simultaneous = (await readDoc<SimultaneousOutage[]>(PATHS.simultaneous, { fresh: true }))?.value ?? [];
+      }
+      blackouts = finalBlackouts;
+      const trimmed = trimBlackouts(finalBlackouts);
+      if (previousBlackoutsJson === null || JSON.stringify(trimmed) !== previousBlackoutsJson) {
+        await writeDoc(PATHS.blackouts, trimmed);
+      }
+      await writeDoc(PATHS.blackoutsSummary, summarizeBlackouts(trimmed, simultaneous, settings, now.getTime()));
+    } catch (err) {
+      if (err instanceof BlobPreconditionFailedError) return { skipped: 'another run updated state first' };
+      console.error('notice update failed:', err);
+      upkeepFailed = true;
     }
-    if (due?.changed) await writeDoc(PATHS.simultaneous, due.simultaneous);
-  } catch (err) {
-    if (err instanceof BlobPreconditionFailedError) return { skipped: 'another run updated state first' };
-    console.error('notice update failed:', err);
-    upkeepFailed = true;
   }
 
   const checkInDue = !saved.checkedInAt || now.getTime() - saved.checkedInAt >= CHECK_IN_MS;
@@ -479,7 +502,7 @@ export async function runOnce(now = new Date()): Promise<RunResult> {
   // If this loses a race the outbox survives, and a resend beats a lost alert.
   await swapDoc(PATHS.engine, { ...next, issues, outbox: remaining, checkedInAt: checkedIn ? now.getTime() : saved.checkedInAt, checkInFails, drilled: drillDue ? month : saved.drilled, leaseUntil: undefined }, etag).catch((err) => console.error('outbox update failed:', err));
 
-  if (Date.now() - started < STATEMENT_CUTOFF_MS) await refreshStatements(now).catch((err) => console.error('statement reading failed:', err));
+  if (Date.now() - started < STATEMENT_CUTOFF_MS) await refreshStatements(now, settings).catch((err) => console.error('statement reading failed:', err));
 
   return {
     customersOut: snapshot.customersOut,

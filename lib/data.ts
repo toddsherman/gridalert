@@ -1,5 +1,6 @@
-import { unstable_cache } from 'next/cache';
+import { unstable_cache } from 'next/cache.js';
 import type { HealthDoc } from './health.ts';
+import { type BlackoutsSummary, emptyBlackoutsSummary, summarizeBlackouts } from './record.ts';
 import { watched } from './registry.ts';
 import { type History, readSettings } from './run.ts';
 import { PATHS, readDoc } from './store.ts';
@@ -33,6 +34,21 @@ const loadAlertLog = unstable_cache(async () => ((await read<AlertEvent[]>(PATHS
 
 const loadBlackouts = unstable_cache(async () => ((await read<Blackout[]>(PATHS.blackouts)) ?? []).filter((b) => watched(b.key)), ['blackouts'], { revalidate: REVALIDATE, tags: [STATE_TAG] });
 
+const loadBlackoutsSummary = unstable_cache(
+  async (): Promise<BlackoutsSummary> => {
+    const summary = await read<BlackoutsSummary>(PATHS.blackoutsSummary);
+    if (summary) return { ...summary, active: summary.active.filter((b) => watched(b.key)) };
+    const [blackouts, outages, settings] = await Promise.all([
+      read<Blackout[]>(PATHS.blackouts),
+      read<SimultaneousOutage[]>(PATHS.simultaneous),
+      readSettings().catch(() => ({ ...DEFAULT_SETTINGS })),
+    ]);
+    return summarizeBlackouts(blackouts ?? [], outages ?? [], settings, Date.now());
+  },
+  ['blackouts-summary'],
+  { revalidate: REVALIDATE, tags: [STATE_TAG] },
+);
+
 const loadSimultaneous = unstable_cache(async () => (await read<SimultaneousOutage[]>(PATHS.simultaneous)) ?? [], ['simultaneous'], { revalidate: REVALIDATE, tags: [STATE_TAG] });
 
 const loadHealth = unstable_cache(() => read<HealthDoc>(PATHS.health), ['health'], { revalidate: REVALIDATE * 5, tags: [STATE_TAG] });
@@ -54,6 +70,7 @@ export const getSnapshot = (): Promise<Snapshot | null> => safe(PATHS.latest, lo
 export const getHistory = (): Promise<History | null> => safe(PATHS.history, loadHistory, null);
 export const getAlertLog = (): Promise<AlertEvent[]> => safe(PATHS.alerts, loadAlertLog, []);
 export const getBlackouts = (): Promise<Blackout[]> => safe(PATHS.blackouts, loadBlackouts, []);
+export const getBlackoutsSummary = (): Promise<BlackoutsSummary> => safe(PATHS.blackoutsSummary, loadBlackoutsSummary, emptyBlackoutsSummary());
 export const getSimultaneous = (): Promise<SimultaneousOutage[]> => safe(PATHS.simultaneous, loadSimultaneous, []);
 export const getHealth = (): Promise<HealthDoc | null> => safe(PATHS.health, loadHealth, null);
 export const getOpenAlerts = (): Promise<OpenAlert[]> => safe(PATHS.engine, loadOpenAlerts, []);

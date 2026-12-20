@@ -39,6 +39,7 @@ const quiet = (): World => ({ weather: [], reports: [], fires: [], quakes: [], k
 /** Paths that fail. The store's functions are captured at import, so a test can't just replace them. */
 let failReads: Set<string>;
 let failWrites: Set<string>;
+let writeLog: string[];
 
 const store = {
   readDoc: async (path: string) => {
@@ -47,17 +48,19 @@ const store = {
     return hit ? { value: JSON.parse(hit.value), etag: String(hit.etag) } : null;
   },
   writeDoc: async (path: string, value: unknown) => {
+    writeLog.push(`write:${path}`);
     if (failWrites.has(path)) throw new Error('blob write failed');
     blobs.set(path, { value: JSON.stringify(value), etag: ++version });
   },
   swapDoc: async (path: string, value: unknown, etag: string | null) => {
+    writeLog.push(`swap:${path}`);
     if (path === 'engine') onSwapEngine?.(value);
     const hit = blobs.get(path);
     if (hit ? String(hit.etag) !== etag : etag !== null) throw new PreconditionFailed();
     blobs.set(path, { value: JSON.stringify(value), etag: ++version });
     return String(version);
   },
-  PATHS: { latest: 'latest', engine: 'engine', history: 'history', alerts: 'alerts', blackouts: 'blackouts', simultaneous: 'simultaneous', news: 'news', health: 'health', settings: 'settings', push: 'push', reports: 'reports', sample: (at: Date) => `archive/${at.toISOString()}` },
+  PATHS: { latest: 'latest', engine: 'engine', history: 'history', alerts: 'alerts', blackouts: 'blackouts', blackoutsSummary: 'blackouts-summary', simultaneous: 'simultaneous', news: 'news', health: 'health', settings: 'settings', push: 'push', reports: 'reports', sample: (at: Date) => `archive/${at.toISOString()}` },
 };
 
 function collect(_prev: unknown, settings: typeof DEFAULT_SETTINGS, now: Date) {
@@ -79,7 +82,7 @@ const setOut = (customers: number) => {
 };
 
 const mockModule = (specifier: string, exports: Record<string, unknown>) =>
-  mock.module(specifier, { exports } as Parameters<typeof mock.module>[1]);
+  mock.module(specifier, { namedExports: exports } as Parameters<typeof mock.module>[1]);
 
 let runOnce: (now: Date) => Promise<unknown>;
 
@@ -120,6 +123,7 @@ beforeEach(async () => {
   blobs.clear();
   failReads = new Set();
   failWrites = new Set();
+  writeLog = [];
   sent = [];
   pushed = [];
   pushDeadlines = [];
@@ -999,5 +1003,43 @@ describe('outbox durability, per-feed huge-feed alerts, partial errors, and push
     assert.equal(pushDeadlines.length, 1);
     assert.equal(typeof pushDeadlines[0], 'number');
     assert.ok(pushDeadlines[0]! >= beforeSend + 200_000 && pushDeadlines[0]! <= Date.now() + 250_000);
+  });
+});
+
+describe('blackouts summary materialization and consolidated cron writes', () => {
+  it('writes PATHS.blackouts once (after engine outbox swap) on a poll that emits dueNotices', async () => {
+    await poll(0);
+    setOut(60_000);
+    await poll(5);
+    await moving(10);
+    writeLog = [];
+    await poll(15);
+
+    assert.deepEqual(titles(), ['Unexplained blackout']);
+    const blackoutWrites = writeLog.filter((entry) => entry === `write:${store.PATHS.blackouts}`);
+    const summaryWrites = writeLog.filter((entry) => entry === `write:${store.PATHS.blackoutsSummary}`);
+    assert.equal(blackoutWrites.length, 1, `expected 1 blackouts write, got ${blackoutWrites.length}: ${writeLog.join(', ')}`);
+    assert.equal(summaryWrites.length, 1);
+
+    const engineNoticeSwapIdx = writeLog.lastIndexOf(`swap:${store.PATHS.engine}`, writeLog.indexOf(`write:${store.PATHS.blackouts}`));
+    const blackoutWriteIdx = writeLog.indexOf(`write:${store.PATHS.blackouts}`);
+    assert.ok(engineNoticeSwapIdx >= 0 && engineNoticeSwapIdx < blackoutWriteIdx, `expected engine outbox swap before blackouts write: ${writeLog.join(', ')}`);
+
+    const summary = (await store.readDoc(store.PATHS.blackoutsSummary))?.value;
+    assert.equal(summary.active.length, 1);
+    assert.equal(summary.openUnknownCount, 1);
+    assert.equal(summary.trackRecord.alerts, 1);
+    assert.equal(summary.unexplainedCustomers, DEFAULT_SETTINGS.unexplainedCustomers);
+  });
+
+  it('performs zero PATHS.blackouts writes on a quiet unchanged poll while refreshing blackoutsSummary', async () => {
+    await poll(0);
+    writeLog = [];
+    await poll(5);
+
+    const blackoutWrites = writeLog.filter((entry) => entry === `write:${store.PATHS.blackouts}`);
+    const summaryWrites = writeLog.filter((entry) => entry === `write:${store.PATHS.blackoutsSummary}`);
+    assert.equal(blackoutWrites.length, 0, `expected 0 blackouts writes on quiet poll, got ${writeLog.join(', ')}`);
+    assert.equal(summaryWrites.length, 1);
   });
 });

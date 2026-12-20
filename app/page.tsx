@@ -4,9 +4,9 @@ import { HowItWorks } from '@/components/HowItWorks';
 import { SignUp } from '@/components/SignUp';
 import { TrackRecord } from '@/components/TrackRecord';
 import { causesKnown, shareExplained } from '@/lib/causes/utility';
-import { getBlackouts, getCachedSettings, getSimultaneous, getSnapshot } from '@/lib/data';
+import { getBlackoutsSummary, getCachedSettings, getSimultaneous, getSnapshot } from '@/lib/data';
 import { eastern, num, threadsSearch, xSearch } from '@/lib/format';
-import { trackRecord } from '@/lib/record';
+import { RECENT_ALERT_MS } from '@/lib/record';
 import { metros, sources } from '@/lib/registry';
 import { PUBLIC_URL } from '@/lib/site';
 import type { Blackout, SimultaneousOutage } from '@/lib/types';
@@ -37,8 +37,7 @@ export const metadata: Metadata = {
   },
 };
 
-/** An alert stays on the page this long after it last changed, for anyone tapping it late. */
-const RECENT_MS = 48 * 3_600_000;
+const RECENT_MS = RECENT_ALERT_MS;
 
 function toArea(b: Blackout): AlertArea {
   return {
@@ -109,10 +108,10 @@ function recentAlerts(blackouts: Blackout[], outages: SimultaneousOutage[], now:
 }
 
 export default async function HomePage() {
-  const [blackouts, outages, snapshot, settings] = await Promise.all([getBlackouts(), getSimultaneous(), getSnapshot(), getCachedSettings()]);
+  const [summary, outages, snapshot, settings] = await Promise.all([getBlackoutsSummary(), getSimultaneous(), getSnapshot(), getCachedSettings()]);
   // Cached pages are rebuilt each poll, so this is at most a few minutes old.
   // eslint-disable-next-line react-hooks/purity
-  const cards = recentAlerts(blackouts, outages, Date.now());
+  const cards = recentAlerts(summary.active, outages, Date.now());
 
   const coverage = snapshot?.customersTotal ? Math.round((snapshot.customersMonitored / snapshot.customersTotal) * 100) : null;
   const readout: Array<[string, string]> = [
@@ -157,7 +156,7 @@ export default async function HomePage() {
         </section>
       )}
 
-      <TrackRecord record={trackRecord(blackouts, outages, settings)} level={settings.unexplainedCustomers} />
+      <TrackRecord record={summary.trackRecord} level={summary.unexplainedCustomers} />
 
       <HowItWorks snapshot={snapshot} settings={settings} />
     </div>

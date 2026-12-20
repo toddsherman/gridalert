@@ -1,5 +1,6 @@
 import { xSearch } from '../format.ts';
 import { BASE_PATH, PUBLIC_URL } from '../site.ts';
+import { safeUrl } from '../sources/http.ts';
 import type { AlertEvent, Settings } from '../types.ts';
 
 export interface Message {
@@ -108,27 +109,45 @@ const isNtfy = (target: string) => {
  */
 const ntfyAuth = (): Record<string, string> => (process.env.NTFY_TOKEN ? { authorization: `Bearer ${process.env.NTFY_TOKEN}` } : {});
 
+function validWebhookUrl(target: string): string {
+  const safe = target.startsWith('https://') ? safeUrl(target) : null;
+  if (!safe) throw new Error('webhook URL must be a public https:// address');
+  return safe;
+}
+
 /**
  * A dead-man's switch. Each call replaces a message scheduled on ntfy's own servers, so if
  * GridAlert or Vercel stops, ntfy delivers the warning without anything here running.
  * Resolves false if the webhook isn't ntfy, which has no such feature.
  */
 export async function checkIn(settings: Settings): Promise<boolean> {
-  if (!settings.webhookUrl || !isNtfy(settings.webhookUrl)) return false;
-  const res = await fetch(`${settings.webhookUrl.replace(/\/$/, '')}/${HEARTBEAT_SEQUENCE}`, {
+  if (!settings.webhookUrl) return false;
+  const target = validWebhookUrl(settings.webhookUrl);
+  if (!isNtfy(target)) return false;
+  const res = await fetch(`${target.replace(/\/$/, '')}/${HEARTBEAT_SEQUENCE}`, {
     method: 'POST',
     body: `GridAlert hasn't finished a poll in over 40 minutes, so blackouts may be going unreported. Check ${siteUrl()}/api/health`,
     headers: { in: HEARTBEAT_DELAY, title: 'GridAlert has stopped', priority: 'high', tags: 'rotating_light', ...ntfyAuth() },
+    redirect: 'manual',
     signal: AbortSignal.timeout(10_000),
   });
-  if (!res.ok) throw new Error(`heartbeat HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    if (res.status >= 300 && res.status < 400) throw new Error(`heartbeat redirect rejected (HTTP ${res.status})`);
+    throw new Error(`heartbeat HTTP ${res.status}`);
+  }
   return true;
 }
 
 async function sendWebhook(target: string, m: Message): Promise<void> {
-  const { body, headers } = webhookRequest(target, m);
-  const res = await fetch(target, { method: 'POST', body, headers, signal: AbortSignal.timeout(10_000) });
-  if (!res.ok) throw new Error(`webhook HTTP ${res.status}`);
+  const url = validWebhookUrl(target);
+  const { body, headers } = webhookRequest(url, m);
+  const res = await fetch(url, { method: 'POST', body, headers, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    if (res.status >= 300 && res.status < 400) throw new Error(`webhook redirect rejected (HTTP ${res.status})`);
+    throw new Error(`webhook HTTP ${res.status}`);
+  }
 }
 
 async function sendEmail(to: string, m: Message): Promise<void> {

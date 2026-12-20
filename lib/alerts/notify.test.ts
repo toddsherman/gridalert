@@ -182,6 +182,33 @@ describe('checkIn', () => {
     assert.equal(await checkIn({ ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.sh:8443/my-topic' }), true);
     assert.equal(calls[0].url, 'https://ntfy.sh:8443/my-topic/gridalert-heartbeat');
   });
+
+  it('rejects HTTP redirects without following them', async () => {
+    for (const status of [301, 302, 307, 308]) {
+      const calls: Array<{ url: string; redirect?: RequestRedirect }> = [];
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        calls.push({ url, redirect: init.redirect });
+        return new Response('', { status, headers: { location: 'http://127.0.0.1:8080/internal' } });
+      }) as unknown as typeof fetch;
+      await assert.rejects(checkIn({ ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.sh/my-topic' }), new RegExp(`heartbeat redirect rejected \\(HTTP ${status}\\)`));
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].redirect, 'manual');
+    }
+  });
+
+  it('rejects non-HTTPS and internal webhook URLs without calling fetch', async () => {
+    const calls = capture();
+    for (const webhookUrl of [
+      'http://ntfy.sh/my-topic',
+      'https://127.0.0.1/my-topic',
+      'https://169.254.169.254/latest',
+      'https://ntfy.local/my-topic',
+      'https://ntfy.internal/my-topic',
+    ]) {
+      await assert.rejects(checkIn({ ...DEFAULT_SETTINGS, webhookUrl }), /public https:\/\/ address/);
+    }
+    assert.equal(calls.length, 0);
+  });
 });
 
 it('words the stuck-feeds alert as urgent, and its all-clear as routine', () => {
@@ -212,5 +239,37 @@ describe('deliver', () => {
   it('reports the channel that took it', async () => {
     globalThis.fetch = (async () => new Response('{}')) as unknown as typeof fetch;
     assert.deepEqual((await deliver(message, { ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.sh/t' })).channels, ['webhook']);
+  });
+
+  it('rejects HTTP redirects without following them', async () => {
+    for (const status of [301, 302, 307, 308]) {
+      const calls: Array<{ url: string; redirect?: RequestRedirect }> = [];
+      globalThis.fetch = (async (url: string, init: RequestInit) => {
+        calls.push({ url, redirect: init.redirect });
+        return new Response('', { status, headers: { location: 'http://127.0.0.1:8080/internal' } });
+      }) as unknown as typeof fetch;
+      await assert.rejects(deliver(message, { ...DEFAULT_SETTINGS, webhookUrl: 'https://example.com/hook' }), new RegExp(`webhook redirect rejected \\(HTTP ${status}\\)`));
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].redirect, 'manual');
+    }
+  });
+
+  it('rejects non-HTTPS and internal webhook URLs without calling fetch', async () => {
+    let called = 0;
+    globalThis.fetch = (async () => {
+      called++;
+      return new Response('{}');
+    }) as unknown as typeof fetch;
+    for (const webhookUrl of [
+      'http://example.com/hook',
+      'https://127.0.0.1/hook',
+      'https://[::1]/hook',
+      'https://169.254.169.254/latest',
+      'https://hook.local/a',
+      'https://hook.internal/a',
+    ]) {
+      await assert.rejects(deliver(message, { ...DEFAULT_SETTINGS, webhookUrl }), /public https:\/\/ address/);
+    }
+    assert.equal(called, 0);
   });
 });

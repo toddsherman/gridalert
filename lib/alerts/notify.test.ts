@@ -141,9 +141,9 @@ describe('checkIn', () => {
   });
 
   function capture() {
-    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
-    globalThis.fetch = (async (url: string, init: { headers: Record<string, string> }) => {
-      calls.push({ url, headers: init.headers });
+    const calls: Array<{ url: string; headers: Record<string, string>; redirect?: RequestRedirect }> = [];
+    globalThis.fetch = (async (url: string, init: { headers: Record<string, string>; redirect?: RequestRedirect }) => {
+      calls.push({ url, headers: init.headers, redirect: init.redirect });
       return new Response('{}');
     }) as unknown as typeof fetch;
     return calls;
@@ -154,6 +154,7 @@ describe('checkIn', () => {
     assert.equal(await checkIn({ ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.sh/my-topic' }), true);
     assert.equal(calls[0].url, 'https://ntfy.sh/my-topic/gridalert-heartbeat');
     assert.equal(calls[0].headers.in, '40m');
+    assert.equal(calls[0].redirect, 'manual');
   });
 
   it('signs ntfy requests with an account token when one is set, so limits are counted on its own', async () => {
@@ -168,6 +169,58 @@ describe('checkIn', () => {
       delete process.env.NTFY_TOKEN;
     }
     assert.equal(webhookRequest('https://ntfy.sh/my-topic', { title: 't', body: 'b', url: 'https://x.test' }).headers.authorization, undefined);
+  });
+
+  it('does not leak NTFY_TOKEN to third-party ntfy.* hosts, non-HTTPS URLs, or trailing-dot hostnames', async () => {
+    const calls = capture();
+    const message = { title: 'Power outage: Test', body: 'B', url: 'https://x.test/a', urgent: true };
+    process.env.NTFY_TOKEN = 'tk_secret';
+    try {
+      const thirdParty = webhookRequest('https://ntfy.example.com/topic', message);
+      assert.equal(thirdParty.headers.authorization, undefined);
+      assert.equal(thirdParty.headers.title, 'Power outage: Test');
+
+      const withPort = webhookRequest('https://ntfy.example.com:8080/topic', message);
+      assert.equal(withPort.headers.authorization, undefined);
+      assert.equal(withPort.headers.title, 'Power outage: Test');
+      assert.equal(withPort.headers.priority, 'high');
+
+      assert.equal(webhookRequest('http://ntfy.sh/topic', message).headers.authorization, undefined);
+      assert.equal(webhookRequest('https://ntfy.sh./topic', message).headers.authorization, undefined);
+
+      await checkIn({ ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.example.com/topic' });
+      assert.equal(calls[0].headers.authorization, undefined);
+      assert.equal(calls[0].redirect, 'manual');
+
+      await deliver(message, { ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.example.com/topic' });
+      assert.equal(calls[1].headers.authorization, undefined);
+      assert.equal(calls[1].redirect, 'manual');
+    } finally {
+      delete process.env.NTFY_TOKEN;
+    }
+  });
+
+  it('sends NTFY_TOKEN to an explicit NTFY_HOST override instead of ntfy.sh', async () => {
+    const calls = capture();
+    const message = { title: 't', body: 'b', url: 'https://x.test' };
+    process.env.NTFY_TOKEN = 'tk_selfhosted';
+    process.env.NTFY_HOST = '  NTFY.EXAMPLE.COM  ';
+    try {
+      assert.equal(webhookRequest('https://ntfy.example.com/topic', message).headers.authorization, 'Bearer tk_selfhosted');
+      assert.equal(webhookRequest('https://ntfy.example.com:8080/topic', message).headers.authorization, 'Bearer tk_selfhosted');
+      assert.equal(webhookRequest('https://ntfy.sh/topic', message).headers.authorization, undefined);
+      assert.equal(webhookRequest('http://ntfy.example.com/topic', message).headers.authorization, undefined);
+      assert.equal(webhookRequest('https://ntfy.example.com./topic', message).headers.authorization, undefined);
+
+      await checkIn({ ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.example.com/topic' });
+      assert.equal(calls[0].headers.authorization, 'Bearer tk_selfhosted');
+
+      await deliver(message, { ...DEFAULT_SETTINGS, webhookUrl: 'https://ntfy.sh/topic' });
+      assert.equal(calls[1].headers.authorization, undefined);
+    } finally {
+      delete process.env.NTFY_TOKEN;
+      delete process.env.NTFY_HOST;
+    }
   });
 
   it('does nothing for a webhook that is not ntfy, or none at all', async () => {

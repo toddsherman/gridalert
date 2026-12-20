@@ -87,7 +87,7 @@ export function webhookRequest(target: string, m: Message): { body: string; head
     // ntfy takes titles in a header, which must be ASCII.
     // The search is a button, which an encoded URL can't break: it has no commas or semicolons.
     const headers = { title: m.title.normalize('NFKD').replace(/[^\x20-\x7e]/g, ''), tags: m.urgent ? 'rotating_light' : 'zap', click: m.url, ...(m.search && { actions: `view, Search X, ${m.search}` }) };
-    return { body: `${m.body}\n${m.url}`, headers: { ...headers, ...(m.urgent && { priority: 'high' }), ...ntfyAuth() } };
+    return { body: `${m.body}\n${m.url}`, headers: { ...headers, ...(m.urgent && { priority: 'high' }), ...ntfyAuth(target) } };
   }
   return { body: JSON.stringify(m), headers: { 'content-type': 'application/json' } };
 }
@@ -105,8 +105,24 @@ const isNtfy = (target: string) => {
  * Without an account, ntfy counts its limits by the sender's address, which Vercel shares among
  * its customers, so someone else's traffic can get GridAlert refused. A token from a free ntfy
  * account, set as NTFY_TOKEN, has it counted on its own.
+ *
+ * Scoped to https://ntfy.sh by default (or the exact hostname in NTFY_HOST) so the token is
+ * never sent to an arbitrary third-party ntfy.* domain.
  */
-const ntfyAuth = (): Record<string, string> => (process.env.NTFY_TOKEN ? { authorization: `Bearer ${process.env.NTFY_TOKEN}` } : {});
+function ntfyAuth(target: string): Record<string, string> {
+  const token = process.env.NTFY_TOKEN;
+  if (!token) return {};
+  let url: URL;
+  try {
+    url = new URL(target);
+  } catch {
+    return {};
+  }
+  if (url.protocol !== 'https:') return {};
+  const allowedHost = process.env.NTFY_HOST?.trim().toLowerCase() || 'ntfy.sh';
+  if (allowedHost.endsWith('.') || url.hostname.endsWith('.')) return {};
+  return url.hostname === allowedHost ? { authorization: `Bearer ${token}` } : {};
+}
 
 /**
  * A dead-man's switch. Each call replaces a message scheduled on ntfy's own servers, so if
@@ -118,7 +134,8 @@ export async function checkIn(settings: Settings): Promise<boolean> {
   const res = await fetch(`${settings.webhookUrl.replace(/\/$/, '')}/${HEARTBEAT_SEQUENCE}`, {
     method: 'POST',
     body: `GridAlert hasn't finished a poll in over 40 minutes, so blackouts may be going unreported. Check ${siteUrl()}/api/health`,
-    headers: { in: HEARTBEAT_DELAY, title: 'GridAlert has stopped', priority: 'high', tags: 'rotating_light', ...ntfyAuth() },
+    headers: { in: HEARTBEAT_DELAY, title: 'GridAlert has stopped', priority: 'high', tags: 'rotating_light', ...ntfyAuth(settings.webhookUrl) },
+    redirect: 'manual',
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`heartbeat HTTP ${res.status}`);
@@ -127,7 +144,7 @@ export async function checkIn(settings: Settings): Promise<boolean> {
 
 async function sendWebhook(target: string, m: Message): Promise<void> {
   const { body, headers } = webhookRequest(target, m);
-  const res = await fetch(target, { method: 'POST', body, headers, signal: AbortSignal.timeout(10_000) });
+  const res = await fetch(target, { method: 'POST', body, headers, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`webhook HTTP ${res.status}`);
 }
 

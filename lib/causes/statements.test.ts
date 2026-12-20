@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import dns from 'node:dns';
+import http from 'node:http';
 import { afterEach, describe, it } from 'node:test';
 import type Anthropic from '@anthropic-ai/sdk';
 import { type Article, articleText, extractStatements, readArticles, verified } from './statements.ts';
@@ -156,6 +158,71 @@ describe('following links', () => {
     });
     assert.deepEqual(await readArticles([{ url: 'https://news.example.com/redir', source: 'x' }]), []);
     assert.deepEqual(cancelled, ['redir', 'fail']);
+  });
+});
+
+describe('readArticles DNS pinning', () => {
+  const realLookup = dns.promises.lookup;
+  const realFetch = globalThis.fetch;
+  const page = `<p>${paragraph}</p><p>${paragraph}</p><p>${paragraph}</p>`;
+  afterEach(() => {
+    dns.promises.lookup = realLookup;
+    globalThis.fetch = realFetch;
+  });
+
+  it('opens zero connections when a hostname resolves to loopback, private, or IPv4-mapped addresses', async () => {
+    let hits = 0;
+    const server = http.createServer((_, res) => {
+      hits++;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(page);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    try {
+      for (const [address, family] of [
+        ['127.0.0.1', 4],
+        ['::1', 6],
+        ['169.254.169.254', 4],
+        ['10.0.0.1', 4],
+        ['::ffff:127.0.0.1', 6],
+      ] as const) {
+        dns.promises.lookup = (async () => [{ address, family }]) as unknown as typeof dns.promises.lookup;
+        const read = await readArticles([{ url: `http://ssrf-test.example.test:${port}/internal-ssrf-check`, source: 'ssrf-test.example.test' }]);
+        assert.deepEqual(read, []);
+      }
+      assert.equal(hits, 0);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('blocks a 302 redirect to a hostname resolving to loopback before connecting', async () => {
+    let hits = 0;
+    const server = http.createServer((_, res) => {
+      hits++;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(page);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    try {
+      dns.promises.lookup = (async () => [{ address: '127.0.0.1', family: 4 }]) as unknown as typeof dns.promises.lookup;
+      let first = true;
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (first) {
+          first = false;
+          return new Response(null, { status: 302, headers: { location: `http://ssrf-hop.example.test:${port}/secret` } });
+        }
+        return realFetch(url, init);
+      }) as unknown as typeof fetch;
+
+      const read = await readArticles([{ url: 'https://public-news.example.test/article', source: 'public-news.example.test' }]);
+      assert.deepEqual(read, []);
+      assert.equal(hits, 0);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });
 

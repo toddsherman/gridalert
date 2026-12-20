@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { deliver, siteUrl } from '@/lib/alerts/notify';
 import { isAdmin, signIn, signOut } from '@/lib/auth';
 import { readSettings } from '@/lib/run';
-import { safeUrl } from '@/lib/sources/http';
+import { isPublicUrl } from '@/lib/sources/http';
 import { PATHS, writeDoc } from '@/lib/store';
 import { DEFAULT_SETTINGS, type Settings } from '@/lib/types';
 
@@ -36,7 +36,7 @@ const clamp = (v: FormDataEntryValue | null, min: number, max: number, fallback:
 export async function saveSettingsAction(_: FormState, form: FormData): Promise<FormState> {
   await requireAdmin();
   const webhookUrl = String(form.get('webhookUrl') ?? '').trim();
-  if (webhookUrl && !(webhookUrl.startsWith('https://') && safeUrl(webhookUrl))) return { error: 'The webhook URL must be a public https:// address.' };
+  if (webhookUrl && !(webhookUrl.startsWith('https://') && (await isPublicUrl(webhookUrl)))) return { error: 'The webhook URL must be a public https:// address.' };
   const rawEmail = form.get('emailTo');
   const emailTo = rawEmail === null ? null : String(rawEmail).trim();
   if (emailTo && !z.string().email().safeParse(emailTo).success) return { error: 'That email address does not look valid.' };

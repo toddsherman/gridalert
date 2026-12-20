@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { before, beforeEach, describe, it, mock } from 'node:test';
 
 class PreconditionFailed extends Error {}
@@ -8,6 +9,8 @@ let version: number;
 let swapCalls: number;
 /** Endpoints and the status their push service answers with. */
 let answers: Record<string, number>;
+/** Endpoints that fail locally before any HTTP response (statusCode === undefined). */
+let localErrors: Record<string, Error>;
 let payloads: string[];
 let sendHook: ((endpoint: string) => Promise<void> | void) | null;
 /** Runs once, just after the next read, to play another request landing in between. */
@@ -31,8 +34,13 @@ const store = {
   PATHS: { push: 'push' },
 };
 
-const mockModule = (specifier: string, exports: Record<string, unknown>) =>
-  mock.module(specifier, { exports } as Parameters<typeof mock.module>[1]);
+const mockModule = (specifier: string, exports: Record<string, unknown>) => {
+  const { default: defaultExport, ...namedExports } = exports;
+  return mock.module(
+    specifier,
+    'default' in exports ? { defaultExport, namedExports } : { namedExports },
+  );
+};
 
 let push: typeof import('./push.ts');
 
@@ -45,6 +53,7 @@ before(async () => {
       sendNotification: async (sub: { endpoint: string }, text: string) => {
         await sendHook?.(sub.endpoint);
         payloads.push(text);
+        if (localErrors[sub.endpoint]) throw localErrors[sub.endpoint];
         const status = answers[sub.endpoint] ?? 201;
         if (status >= 300) throw Object.assign(new Error(`HTTP ${status}`), { statusCode: status });
         return { statusCode: status };
@@ -61,6 +70,7 @@ beforeEach(() => {
   version = 0;
   swapCalls = 0;
   answers = {};
+  localErrors = {};
   payloads = [];
   sendHook = null;
   meanwhile = null;
@@ -74,6 +84,42 @@ describe('who can sign up', () => {
   it('takes only the push services browsers really use', () => {
     for (const ok of ['https://fcm.googleapis.com/fcm/send/abc', 'https://web.push.apple.com/QG', 'https://updates.push.services.mozilla.com/wpush/v2/x', 'https://wns2-par02p.notify.windows.com/w/?token=x']) assert.ok(push.isPushEndpoint(ok), ok);
     for (const bad of ['http://fcm.googleapis.com/fcm/send/abc', 'https://evil.example/fcm.googleapis.com', 'https://fcm.googleapis.com.evil.example/x', 'https://169.254.169.254/', 'not a url']) assert.ok(!push.isPushEndpoint(bad), bad);
+  });
+
+  it('validates base64url p256dh and auth key formats and byte lengths', () => {
+    const ecdh = crypto.createECDH('prime256v1');
+    const validP256dh = ecdh.generateKeys().toString('base64url');
+    const validAuth = crypto.randomBytes(16).toString('base64url');
+
+    assert.ok(push.isValidP256dh(validP256dh));
+    assert.ok(push.isValidP256dh(`${validP256dh}=`));
+    assert.ok(push.isValidAuth(validAuth));
+    assert.ok(push.isValidAuth(`${validAuth}==`));
+
+    const wrongPrefix = Buffer.alloc(65, 1);
+    wrongPrefix[0] = 0x02;
+    for (const badP256dh of [
+      '',
+      'invalid-key-marker',
+      Buffer.alloc(64, 4).toString('base64url'),
+      Buffer.alloc(66, 4).toString('base64url'),
+      wrongPrefix.toString('base64url'),
+      validP256dh.replace('-', '+').replace('_', '/') + '!',
+      `${validP256dh}==`,
+    ]) {
+      assert.ok(!push.isValidP256dh(badP256dh), badP256dh);
+    }
+
+    for (const badAuth of [
+      '',
+      'invalid-auth-marker',
+      Buffer.alloc(15, 1).toString('base64url'),
+      Buffer.alloc(17, 1).toString('base64url'),
+      `${validAuth}=`,
+      '!!!!'.repeat(6),
+    ]) {
+      assert.ok(!push.isValidAuth(badAuth), badAuth);
+    }
   });
 
   it('keeps one entry per browser', async () => {
@@ -138,6 +184,24 @@ describe('a test the reader asks for', () => {
       assert.deepEqual(doc!.value, [sub(1)]);
     }
   });
+
+  it('does not persist a new subscription when delivery fails locally or with an HTTP error', async () => {
+    localErrors[sub(1).endpoint] = new Error('The subscription p256dh value should be 65 bytes long.');
+    await assert.rejects(push.sendTest(sub(1), message), /p256dh value should be 65 bytes/);
+    assert.equal(doc, null);
+    assert.equal(swapCalls, 0);
+
+    answers[sub(2).endpoint] = 503;
+    await assert.rejects(push.sendTest(sub(2), message), /HTTP 503/);
+    assert.equal(doc, null);
+    assert.equal(swapCalls, 0);
+  });
+
+  it('returns full when a new subscription delivers but storage is at capacity', async () => {
+    doc = { value: Array.from({ length: push.MAX_SUBSCRIBERS }, (_, i) => sub(i)), etag: '0' };
+    assert.equal(await push.sendTest(sub(-1), message), 'full');
+    assert.equal(swapCalls, 0);
+  });
 });
 
 describe('sending an alert', () => {
@@ -172,6 +236,22 @@ describe('sending an alert', () => {
     await assert.rejects(push.sendToSubscribers(message), /all 2 browser deliveries failed/);
     assert.deepEqual(endpoints(), [sub(1).endpoint, sub(2).endpoint]);
     assert.equal(swapCalls, 0);
+  });
+
+  it('prunes locally invalid key entries while keeping HTTP 400, 403, and transient network failures intact', async () => {
+    doc = { value: [sub(1), sub(2), sub(3), sub(4), sub(5), sub(6)], etag: '0' };
+    localErrors = {
+      [sub(1).endpoint]: new Error('The subscription p256dh value should be 65 bytes long.'),
+      [sub(2).endpoint]: new Error('The subscription auth key should be at least 16 bytes long'),
+      [sub(3).endpoint]: Object.assign(new Error('Public key is not valid for specified curve'), { code: 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY' }),
+      [sub(6).endpoint]: new Error('Socket timeout'),
+    };
+    answers = {
+      [sub(4).endpoint]: 400,
+      [sub(5).endpoint]: 403,
+    };
+    await assert.rejects(push.sendToSubscribers(message), /all 3 browser deliveries failed/);
+    assert.deepEqual(endpoints(), [sub(4).endpoint, sub(5).endpoint, sub(6).endpoint]);
   });
 
   it('stops starting new deliveries once the deadline has passed', async () => {
